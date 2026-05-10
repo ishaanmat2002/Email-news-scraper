@@ -9,9 +9,14 @@ import re
 import datetime
 import time
 import json
+import warnings
 import requests
 from bs4 import BeautifulSoup
 import google.generativeai as genai
+
+# Suppress SDK deprecation warnings to keep your GitHub Actions logs perfectly clean
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+warnings.filterwarnings("ignore", category=UserWarning)
 
 # --- CONFIGURATION (Loaded from secure GitHub Secrets) ---
 IMAP_SERVER = os.getenv("IMAP_SERVER", "imap.gmail.com")
@@ -91,45 +96,51 @@ def call_gemini_with_rate_limit(prompt, use_json=False):
         return f"Error: {str(e)}"
 
 def batch_screen_emails(emails_list):
-    """Sends all email metadata to Gemini in ONE single batch call."""
+    """Sends all email metadata to Gemini in ONE single batch call, saving daily RPD."""
     if not emails_list:
-        return {}
+        return []
 
     formatted_emails = ""
     for idx, em in enumerate(emails_list):
         formatted_emails += (
             f"ID: {idx}\n"
-            f"SUB: {em['subject']}\n"
-            f"TXT: {em['snippet'][:400]}\n\n" # Hard-truncated to save input tokens
+            f"SENDER: {em['sender']}\n"
+            f"SUBJECT: {em['subject']}\n"
+            f"SNIPPET: {em['snippet'][:200].strip()}\n\n" # Ultra-tight truncation for input tokens
         )
 
     prompt = (
-        "Classify these emails into category groups or mark as IGNORE if spam, promo, personal, receipt, or alert:\n"
-        "Categories: Venture Capital & Startups, Financial Markets & Economics, Marketing, Growth & D2C, Tech Infrastructure & Operations.\n\n"
+        "You are an email screening assistant. Review the list of emails below and identify "
+        "which ones are high-value newsletters, news updates, or market briefs belonging to these categories:\n"
+        "  - Venture Capital & Startups\n"
+        "  - Financial Markets & Economics\n"
+        "  - Marketing, Growth & D2C\n"
+        "  - Tech Infrastructure & Operations\n\n"
+        "Strictly ignore promotional spam, ads, transactional receipts (billing/order confirmations), social updates (LinkedIn/Twitter), "
+        "security alerts, personal emails, and general noise.\n\n"
         f"{formatted_emails}"
         "--- INSTRUCTIONS ---\n"
-        "Return strictly JSON. No markdown wrappers. Schema:\n"
+        "Respond strictly in JSON format. Do not write markdown wrappers or conversational intro text. "
+        "Provide exactly this JSON structure listing ONLY the IDs of emails that must be processed. If none, return an empty array:\n"
         "{\n"
-        '  "decisions": [\n'
-        '    {"id": 0, "decision": "PROCESS" | "IGNORE"}\n'
-        '  ]\n'
+        '  "process_ids": [1, 4]\n'
         "}"
     )
 
     print(f"Batch screening {len(emails_list)} email(s) in a single API request...")
     response_text = call_gemini_with_rate_limit(prompt, use_json=True)
     
-    decisions_map = {}
+    if "```json" in response_text:
+        response_text = response_text.split("```json")[1].split("```")[0].strip()
+    elif "```" in response_text:
+        response_text = response_text.split("```")[1].split("```")[0].strip()
+
     try:
         data = json.loads(response_text)
-        for item in data.get("decisions", []):
-            decisions_map[int(item["id"])] = item["decision"]
+        return [int(i) for i in data.get("process_ids", [])]
     except Exception as e:
-        print(f"Failed to parse batch JSON response: {e}. Defaulting to PROCESS.")
-        for idx in range(len(emails_list)):
-            decisions_map[idx] = "PROCESS"
-            
-    return decisions_map
+        print(f"Failed to parse batch JSON: {e}. Defaulting to processing nothing to protect rates.")
+        return []
 
 def extract_valid_links(text_body, html_body):
     urls = []
@@ -169,7 +180,6 @@ def scrape_url_content(url):
             element.decompose()
             
         paragraphs = [p.get_text().strip() for p in soup.find_all("p") if len(p.get_text().strip()) > 30]
-        # Keep it small to minimize input tokens
         content_text = "\n\n".join(paragraphs[:8])
         return content_text if content_text else "[No readable article content found on page]"
     except Exception as e:
@@ -178,13 +188,12 @@ def scrape_url_content(url):
 def analyze_with_gemini(sender, subject, email_body, scraped_data):
     scraped_context = ""
     for idx, (url, content) in enumerate(scraped_data.items(), 1):
-        # Truncate scraped text tightly to save input tokens
         scraped_context += f"--- SOURCE #{idx} ({url}) ---\n{content[:2500]}\n\n"
 
     prompt = (
         f"SENDER: {sender}\n"
         f"SUBJECT: {subject}\n"
-        f"EMAIL_BODY:\n{email_body[:3000]}\n\n" # Truncated input
+        f"EMAIL_BODY:\n{email_body[:3000]}\n\n"
         f"{scraped_context}"
         "--- INSTRUCTIONS ---\n"
         "Analyze the context. You must output a single JSON object matching this schema exactly. BE HIGHLY CONCISE.\n"
@@ -197,7 +206,7 @@ def analyze_with_gemini(sender, subject, email_body, scraped_data):
         '  ],\n'
         '  "sources": ["URL 1", "URL 2"]\n'
         "}\n"
-        "CRITICAL FOR TOKEN SAVING: Keep the summary extremely short. If metrics or insights do not exist, "
+        "CRITICAL: Keep the summary extremely short. If metrics or insights do not exist, "
         "leave the arrays completely empty [] (DO NOT write text like 'No metrics found'). No conversational preamble."
     )
 
@@ -266,7 +275,6 @@ def build_html_template(categories_data):
                     """
                 source_html += "</div>"
 
-            # Fallback generated locally by Python (saves model tokens)
             if item['metrics']:
                 metrics_html = "<ul style='margin: 0; padding-left: 14px; font-size: 12px; line-height: 1.4; color: #334155;'>"
                 for met in item['metrics']:
@@ -375,9 +383,10 @@ def main():
 
         print(f"Found {len(mail_ids)} email(s) in the last 24 hours.")
         
-        LIMIT = 5
+        # Generous limit set to 100 to catch everything from your 24h window
+        LIMIT = 100
         if len(mail_ids) > LIMIT:
-            print(f"⚠️ Backlog detected! Limiting this run to the {LIMIT} most recent emails.")
+            print(f"⚠️ Extreme backlog detected! Limiting this run to the {LIMIT} most recent emails.")
             mail_ids = mail_ids[-LIMIT:]
 
         # Pre-load metadata for batch screening
@@ -402,8 +411,8 @@ def main():
                         'msg': msg
                     })
 
-        # Smart Batch Screening
-        decisions_map = batch_screen_emails(emails_to_evaluate)
+        # Smart Batch Screening (Exactly 1 API Call for all 72+ emails)
+        process_ids = batch_screen_emails(emails_to_evaluate)
         
         categories_data = {
             "Venture Capital & Startups": [],
@@ -418,10 +427,11 @@ def main():
         # Process filtered results
         for em in emails_to_evaluate:
             mail_id = em['mail_id']
-            decision = decisions_map.get(em['id_idx'], "IGNORE")
+            idx = em['id_idx']
             
-            if decision == "IGNORE":
-                print(f"👉 Smart Guard: Email '{em['subject']}' classified as IGNORE. Skipping.")
+            # Silently ignore the spam to keep your Actions logs clean and fast
+            if idx not in process_ids:
+                mail.store(mail_id, "+FLAGS", "\\Seen")
                 continue
             
             print(f"\n👉 Processing high-value news: '{em['subject']}' from {em['sender']}...")
@@ -457,6 +467,7 @@ def main():
                 })
                 has_valuable_data = True
                 print("👉 Successfully parsed analysis JSON.")
+                mail.store(mail_id, "+FLAGS", "\\Seen")
             except Exception as e:
                 print(f"👉 Error processing JSON mapping output: {e}. Output was:\n{analysis_raw}")
 
