@@ -90,7 +90,8 @@ def is_valuable_newsletter(sender, subject, body_snippet):
         "If it is a valid newsletter or news update that fits our categories, respond with exactly 'PROCESS'."
     )
     try:
-        model = genai.GenerativeModel("gemini-1.5-flash")
+        # Upgraded to current stable workhorse model gemini-2.5-flash
+        model = genai.GenerativeModel("gemini-2.5-flash")
         response = model.generate_content(prompt)
         decision = response.text.strip().upper()
         return "PROCESS" in decision
@@ -162,7 +163,8 @@ def analyze_with_gemini(sender, subject, email_body, scraped_data):
     )
 
     try:
-        model = genai.GenerativeModel("gemini-1.5-flash")
+        # Upgraded to current stable workhorse model gemini-2.5-flash
+        model = genai.GenerativeModel("gemini-2.5-flash")
         response = model.generate_content(prompt)
         return response.text.strip()
     except Exception as e:
@@ -194,8 +196,6 @@ def main():
     try:
         mail = connect_to_inbox()
         
-        # --- 24-HOUR FILTER ---
-        # Format yesterday's date in IMAP format (e.g., "10-May-2026")
         yesterday = (datetime.date.today() - datetime.timedelta(days=1)).strftime("%d-%b-%Y")
         search_criterion = f'(UNSEEN SINCE "{yesterday}")'
         print(f"Searching for unread emails received since {yesterday}...")
@@ -209,7 +209,6 @@ def main():
 
         print(f"Found {len(mail_ids)} unread email(s) in the last 24 hours.")
         
-        # Limit to the 5 most recent unread emails per run to protect run-times
         LIMIT = 5
         if len(mail_ids) > LIMIT:
             print(f"⚠️ Backlog detected! Limiting this run to the {LIMIT} most recent emails.")
@@ -229,17 +228,16 @@ def main():
                     raw_content_to_show = text_body if text_body else "[HTML Content Only]"
                     print(f"\nProcessing: '{subject}' from {sender}...")
 
-                    # --- SMART GUARD (Step 1: Check Metadata) ---
+                    # Metadata Check
                     snippet = raw_content_to_show[:1000]
                     if not is_valuable_newsletter(sender, subject, snippet):
                         print("👉 Smart Guard: Promotional spam, alert, or social mail detected. Skipping scrape.")
-                        # Mark ignored emails as read so they don't clog future searches
                         mail.store(mail_id, "+FLAGS", "\\Seen")
                         continue
 
                     print("👉 Smart Guard: Verified as high-value news. Commencing link extraction...")
 
-                    # Extract targets to crawl (Step 2: Deep Dive)
+                    # Deep Dive / Scrape
                     discovered_links = extract_valid_links(text_body, html_body)
                     
                     scraped_data = {}
@@ -248,7 +246,7 @@ def main():
                         for link in discovered_links[:3]:
                             scraped_data[link] = scrape_url_content(link)
 
-                    # Hand off the combined intelligence to Gemini
+                    # Summarize
                     analysis = analyze_with_gemini(sender, subject, raw_content_to_show, scraped_data)
                     print("👉 Successfully generated deep brief.")
                     compiled_briefs.append(analysis)
