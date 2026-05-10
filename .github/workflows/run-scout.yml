@@ -3,7 +3,7 @@ name: Run Email Scout
 on:
   schedule:
     # Runs everyday at 8:00 AM UTC (1:30 PM Indian Standard Time)
-    - cron: '0 8 * * *'
+    - cron: '30 14 * * *'
   workflow_dispatch: # This adds the manual "play" button so you can run it whenever you want
 
 jobs:
