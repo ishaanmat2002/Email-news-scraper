@@ -6,6 +6,7 @@ from email.mime.text import MIMEText
 import smtplib
 import os
 import re
+import datetime
 import requests
 from bs4 import BeautifulSoup
 import google.generativeai as genai
@@ -73,6 +74,30 @@ def clean_header(header_val):
         return decoded.decode(encoding or "utf-8", errors="ignore")
     return decoded
 
+def is_valuable_newsletter(sender, subject, body_snippet):
+    """Fast, lightweight classification to stop spam/promos before scraping links."""
+    prompt = (
+        f"SENDER: {sender}\n"
+        f"SUBJECT: {subject}\n"
+        f"SNIPPET: {body_snippet[:800]}\n\n"
+        "--- INSTRUCTIONS ---\n"
+        "Determine if this email is a valuable news update, industry newsletter, or market brief belonging to these categories:\n"
+        "  - Venture Capital & Startups\n"
+        "  - Financial Markets & Economics\n"
+        "  - Marketing, Growth & D2C\n"
+        "  - Tech Infrastructure & Operations\n\n"
+        "If it is promotional spam, an ad, a transactional receipt (billing/order confirmation), a social notification (LinkedIn/Twitter), personal email, or unrelated noise, respond with exactly 'IGNORE'.\n"
+        "If it is a valid newsletter or news update that fits our categories, respond with exactly 'PROCESS'."
+    )
+    try:
+        model = genai.GenerativeModel("gemini-1.5-flash")
+        response = model.generate_content(prompt)
+        decision = response.text.strip().upper()
+        return "PROCESS" in decision
+    except Exception as e:
+        print(f"Error in pre-filtering: {e}")
+        return True # Fallback to True to avoid missing emails on API hiccups
+
 def extract_valid_links(text_body, html_body):
     urls = []
     if html_body:
@@ -126,15 +151,7 @@ def analyze_with_gemini(sender, subject, email_body, scraped_data):
         f"EMAIL_BODY:\n{email_body}\n\n"
         f"{scraped_context}"
         "--- INSTRUCTIONS ---\n"
-        "Step 1: Determine if this email is a promotional ad, social alert, system notification, personal email, or transaction receipt. "
-        "If yes, respond ONLY with 'Status: IGNORE' and nothing else.\n"
-        "Step 2: If it is a valuable newsletter/market brief, analyze BOTH the email text AND the external scraped article text provided above.\n"
-        "Step 3: Categorize it into exactly ONE of these MECE folders:\n"
-        "  - Venture Capital & Startups\n"
-        "  - Financial Markets & Economics\n"
-        "  - Marketing, Growth & D2C\n"
-        "  - Tech Infrastructure & Operations\n\n"
-        "Step 4: Output a deep, synthesized Markdown briefing in the following structure:\n"
+        "Using BOTH the email text AND the external crawled pages provided above, construct a deep, synthesized Markdown briefing in the following structure:\n\n"
         "### [MECE Category]\n"
         "**Subject**: [Subject]\n"
         "**Sender**: [Sender]\n"
@@ -152,20 +169,14 @@ def analyze_with_gemini(sender, subject, email_body, scraped_data):
         return f"Error processing with Gemini API: {str(e)}"
 
 def send_digest_email(subject, text_content):
-    """Sends the compiled markdown digest to your own email address."""
     print("Preparing to send daily digest email...")
-    
-    # We construct a MIME container to support a clean, styled layout
     msg = MIMEMultipart()
     msg['From'] = EMAIL_ADDRESS
     msg['To'] = EMAIL_ADDRESS
     msg['Subject'] = subject
-
-    # Convert simple Markdown headers/bullets to clean plaintext formatting for easy reading
     msg.attach(MIMEText(text_content, 'plain', 'utf-8'))
 
     try:
-        # Connect to Gmail SMTP Outgoing server on port 587
         server = smtplib.SMTP("smtp.gmail.com", 587)
         server.starttls()
         server.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
@@ -182,16 +193,28 @@ def main():
 
     try:
         mail = connect_to_inbox()
-        status, messages = mail.search(None, "UNSEEN")
+        
+        # --- 24-HOUR FILTER ---
+        # Format yesterday's date in IMAP format (e.g., "10-May-2026")
+        yesterday = (datetime.date.today() - datetime.timedelta(days=1)).strftime("%d-%b-%Y")
+        search_criterion = f'(UNSEEN SINCE "{yesterday}")'
+        print(f"Searching for unread emails received since {yesterday}...")
+        
+        status, messages = mail.search(None, search_criterion)
         mail_ids = messages[0].split()
 
         if not mail_ids:
-            print("No new unread emails found.")
+            print("No new unread emails found from the last 24 hours.")
             return
 
-        print(f"Found {len(mail_ids)} unread email(s). Starting deep-scouting...")
+        print(f"Found {len(mail_ids)} unread email(s) in the last 24 hours.")
         
-        # This list will compile all successful briefings
+        # Limit to the 5 most recent unread emails per run to protect run-times
+        LIMIT = 5
+        if len(mail_ids) > LIMIT:
+            print(f"⚠️ Backlog detected! Limiting this run to the {LIMIT} most recent emails.")
+            mail_ids = mail_ids[-LIMIT:]
+
         compiled_briefs = []
 
         for mail_id in mail_ids:
@@ -206,7 +229,17 @@ def main():
                     raw_content_to_show = text_body if text_body else "[HTML Content Only]"
                     print(f"\nProcessing: '{subject}' from {sender}...")
 
-                    # Extract targets to crawl
+                    # --- SMART GUARD (Step 1: Check Metadata) ---
+                    snippet = raw_content_to_show[:1000]
+                    if not is_valuable_newsletter(sender, subject, snippet):
+                        print("👉 Smart Guard: Promotional spam, alert, or social mail detected. Skipping scrape.")
+                        # Mark ignored emails as read so they don't clog future searches
+                        mail.store(mail_id, "+FLAGS", "\\Seen")
+                        continue
+
+                    print("👉 Smart Guard: Verified as high-value news. Commencing link extraction...")
+
+                    # Extract targets to crawl (Step 2: Deep Dive)
                     discovered_links = extract_valid_links(text_body, html_body)
                     
                     scraped_data = {}
@@ -217,27 +250,18 @@ def main():
 
                     # Hand off the combined intelligence to Gemini
                     analysis = analyze_with_gemini(sender, subject, raw_content_to_show, scraped_data)
-                    
-                    if "Status: IGNORE" in analysis:
-                        print("👉 Non-news item (Promo/Social/Alert). Ignored.")
-                    else:
-                        print("👉 Successfully generated brief.")
-                        compiled_briefs.append(analysis)
-                        
-                        # Mark as read once successfully processed
-                        mail.store(mail_id, "+FLAGS", "\\Seen")
+                    print("👉 Successfully generated deep brief.")
+                    compiled_briefs.append(analysis)
+                    mail.store(mail_id, "+FLAGS", "\\Seen")
 
         mail.close()
         mail.logout()
 
-        # If we compiled any valuable briefs, send them in one master email!
         if compiled_briefs:
             master_digest = "\n\n=========================================\n\n".join(compiled_briefs)
-            
-            # Send the email to yourself
-            send_digest_email("Automated: Daily VC & Markets Scouting Digest", master_digest)
+            send_digest_email("Daily VC & Markets Scouting Digest 🚀", master_digest)
         else:
-            print("No actionable news found today. No digest email sent.")
+            print("No actionable news found in the last 24 hours. No digest email sent.")
 
     except Exception as e:
         print(f"An error occurred: {e}")
