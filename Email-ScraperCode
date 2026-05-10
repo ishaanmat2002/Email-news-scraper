@@ -1,0 +1,246 @@
+import imaplib
+import email
+from email.header import decode_header
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+import smtplib
+import os
+import re
+import requests
+from bs4 import BeautifulSoup
+import google.generativeai as genai
+
+# --- CONFIGURATION (Loaded from secure GitHub Secrets) ---
+IMAP_SERVER = os.getenv("IMAP_SERVER", "imap.gmail.com")
+EMAIL_ADDRESS = os.getenv("EMAIL_ADDRESS")
+EMAIL_PASSWORD = os.getenv("EMAIL_PASSWORD")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+
+if GEMINI_API_KEY:
+    genai.configure(api_key=GEMINI_API_KEY)
+else:
+    raise ValueError("GEMINI_API_KEY secret is missing!")
+
+# Blacklist to prevent scraping trackers, unsubscribe links, and social shares
+JUNK_KEYWORDS = [
+    "unsubscribe", "preferences", "optout", "opt-out", "forward", "manage-sub",
+    "twitter.com", "linkedin.com", "facebook.com", "youtube.com", "instagram.com",
+    "github.com", "google.com", "apple.com", "microsoft.com", "privacy", "terms",
+    "view-in-browser", "browser-view", "mailto:", "tel:", "slack.com", "zoom.us", 
+    "doubleclick.net", "gravatar.com", "wp.com", "schema.org", "substack.com/sign-in",
+    "profile", "login", "register", "signup", "settings", "feedback", "support"
+]
+
+def connect_to_inbox():
+    print("Connecting to inbox...")
+    mail = imaplib.IMAP4_SSL(IMAP_SERVER)
+    mail.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
+    mail.select("inbox")
+    return mail
+
+def get_email_content(msg):
+    text_body = ""
+    html_body = ""
+    if msg.is_multipart():
+        for part in msg.walk():
+            content_type = part.get_content_type()
+            content_disposition = str(part.get("Content-Disposition"))
+            if "attachment" not in content_disposition:
+                if content_type == "text/plain":
+                    try:
+                        text_body = part.get_payload(decode=True).decode(errors="ignore")
+                    except Exception:
+                        pass
+                elif content_type == "text/html":
+                    try:
+                        html_body = part.get_payload(decode=True).decode(errors="ignore")
+                    except Exception:
+                        pass
+    else:
+        content_type = msg.get_content_type()
+        if content_type == "text/html":
+            html_body = msg.get_payload(decode=True).decode(errors="ignore")
+        else:
+            text_body = msg.get_payload(decode=True).decode(errors="ignore")
+            
+    return text_body, html_body
+
+def clean_header(header_val):
+    if not header_val:
+        return "Unknown"
+    decoded, encoding = decode_header(header_val)[0]
+    if isinstance(decoded, bytes):
+        return decoded.decode(encoding or "utf-8", errors="ignore")
+    return decoded
+
+def extract_valid_links(text_body, html_body):
+    urls = []
+    if html_body:
+        soup = BeautifulSoup(html_body, "html.parser")
+        for tag in soup.find_all("a", href=True):
+            urls.append(tag["href"])
+    else:
+        url_pattern = re.compile(r'https?://[^\s<>"]+|www\.[^\s<>"]+')
+        urls = url_pattern.findall(text_body)
+    
+    valid_links = []
+    for url in urls:
+        url_lower = url.lower()
+        if not url_lower.startswith(("http://", "https://")):
+            continue
+        if any(keyword in url_lower for keyword in JUNK_KEYWORDS):
+            continue
+        if url not in valid_links:
+            valid_links.append(url)
+            
+    return valid_links
+
+def scrape_url_content(url):
+    print(f"Scraping content from: {url}")
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    }
+    try:
+        response = requests.get(url, headers=headers, timeout=10)
+        if response.status_code != 200:
+            return f"[Could not read page: Returned HTTP {response.status_code}]"
+            
+        soup = BeautifulSoup(response.text, "html.parser")
+        for element in soup(["script", "style", "header", "footer", "nav", "aside", "form"]):
+            element.decompose()
+            
+        paragraphs = [p.get_text().strip() for p in soup.find_all("p") if len(p.get_text().strip()) > 30]
+        content_text = "\n\n".join(paragraphs[:20])
+        return content_text if content_text else "[No readable article content found on page]"
+    except Exception as e:
+        return f"[Failed to scrape due to connection error: {str(e)}]"
+
+def analyze_with_gemini(sender, subject, email_body, scraped_data):
+    scraped_context = ""
+    for idx, (url, content) in enumerate(scraped_data.items(), 1):
+        scraped_context += f"--- SCRAPED LINK SOURCE #{idx} ({url}) ---\n{content[:12000]}\n\n"
+
+    prompt = (
+        f"SENDER: {sender}\n"
+        f"SUBJECT: {subject}\n"
+        f"EMAIL_BODY:\n{email_body}\n\n"
+        f"{scraped_context}"
+        "--- INSTRUCTIONS ---\n"
+        "Step 1: Determine if this email is a promotional ad, social alert, system notification, personal email, or transaction receipt. "
+        "If yes, respond ONLY with 'Status: IGNORE' and nothing else.\n"
+        "Step 2: If it is a valuable newsletter/market brief, analyze BOTH the email text AND the external scraped article text provided above.\n"
+        "Step 3: Categorize it into exactly ONE of these MECE folders:\n"
+        "  - Venture Capital & Startups\n"
+        "  - Financial Markets & Economics\n"
+        "  - Marketing, Growth & D2C\n"
+        "  - Tech Infrastructure & Operations\n\n"
+        "Step 4: Output a deep, synthesized Markdown briefing in the following structure:\n"
+        "### [MECE Category]\n"
+        "**Subject**: [Subject]\n"
+        "**Sender**: [Sender]\n"
+        "**Summary & Additional Context**: [Synthesize a rich 1-2 paragraph briefing. Crucially, merge the email content with the extra details found in the scraped pages. Elaborate on details, background context, or developments NOT explained in the email itself.]\n"
+        "**Key Metrics & Data Points**: [Exhaustive bullet list of financial amounts, valuations, growth rates, percentages, or transaction specs discovered across the email and links.]\n"
+        "**Key Entities & Insights**: [List major companies/people mentioned. Provide a 1-sentence analytical value-add for each based on the crawled context.]\n"
+        "**Scraped Sources Checked**: [List of URLs used for this deep dive]"
+    )
+
+    try:
+        model = genai.GenerativeModel("gemini-1.5-flash")
+        response = model.generate_content(prompt)
+        return response.text.strip()
+    except Exception as e:
+        return f"Error processing with Gemini API: {str(e)}"
+
+def send_digest_email(subject, text_content):
+    """Sends the compiled markdown digest to your own email address."""
+    print("Preparing to send daily digest email...")
+    
+    # We construct a MIME container to support a clean, styled layout
+    msg = MIMEMultipart()
+    msg['From'] = EMAIL_ADDRESS
+    msg['To'] = EMAIL_ADDRESS
+    msg['Subject'] = subject
+
+    # Convert simple Markdown headers/bullets to clean plaintext formatting for easy reading
+    msg.attach(MIMEText(text_content, 'plain', 'utf-8'))
+
+    try:
+        # Connect to Gmail SMTP Outgoing server on port 587
+        server = smtplib.SMTP("smtp.gmail.com", 587)
+        server.starttls()
+        server.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
+        server.sendmail(EMAIL_ADDRESS, EMAIL_ADDRESS, msg.as_string())
+        server.close()
+        print("Success! Digest email sent to your inbox.")
+    except Exception as e:
+        print(f"Failed to send email digest: {e}")
+
+def main():
+    if not EMAIL_ADDRESS or not EMAIL_PASSWORD:
+        print("Error: EMAIL_ADDRESS or EMAIL_PASSWORD secrets are missing.")
+        return
+
+    try:
+        mail = connect_to_inbox()
+        status, messages = mail.search(None, "UNSEEN")
+        mail_ids = messages[0].split()
+
+        if not mail_ids:
+            print("No new unread emails found.")
+            return
+
+        print(f"Found {len(mail_ids)} unread email(s). Starting deep-scouting...")
+        
+        # This list will compile all successful briefings
+        compiled_briefs = []
+
+        for mail_id in mail_ids:
+            res, msg_data = mail.fetch(mail_id, "(RFC822)")
+            for response_part in msg_data:
+                if isinstance(response_part, tuple):
+                    msg = email.message_from_bytes(response_part[1])
+                    subject = clean_header(msg["Subject"])
+                    sender = clean_header(msg["From"])
+                    
+                    text_body, html_body = get_email_content(msg)
+                    raw_content_to_show = text_body if text_body else "[HTML Content Only]"
+                    print(f"\nProcessing: '{subject}' from {sender}...")
+
+                    # Extract targets to crawl
+                    discovered_links = extract_valid_links(text_body, html_body)
+                    
+                    scraped_data = {}
+                    if discovered_links:
+                        print(f"Discovered {len(discovered_links)} valid link(s). Scraping top 3...")
+                        for link in discovered_links[:3]:
+                            scraped_data[link] = scrape_url_content(link)
+
+                    # Hand off the combined intelligence to Gemini
+                    analysis = analyze_with_gemini(sender, subject, raw_content_to_show, scraped_data)
+                    
+                    if "Status: IGNORE" in analysis:
+                        print("👉 Non-news item (Promo/Social/Alert). Ignored.")
+                    else:
+                        print("👉 Successfully generated brief.")
+                        compiled_briefs.append(analysis)
+                        
+                        # Mark as read once successfully processed
+                        mail.store(mail_id, "+FLAGS", "\\Seen")
+
+        mail.close()
+        mail.logout()
+
+        # If we compiled any valuable briefs, send them in one master email!
+        if compiled_briefs:
+            master_digest = "\n\n=========================================\n\n".join(compiled_briefs)
+            
+            # Send the email to yourself
+            send_digest_email("Automated: Daily VC & Markets Scouting Digest", master_digest)
+        else:
+            print("No actionable news found today. No digest email sent.")
+
+    except Exception as e:
+        print(f"An error occurred: {e}")
+
+if __name__ == "__main__":
+    main()
