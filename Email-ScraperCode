@@ -7,6 +7,8 @@ import smtplib
 import os
 import re
 import datetime
+import time
+import json
 import requests
 from bs4 import BeautifulSoup
 import google.generativeai as genai
@@ -74,30 +76,73 @@ def clean_header(header_val):
         return decoded.decode(encoding or "utf-8", errors="ignore")
     return decoded
 
-def is_valuable_newsletter(sender, subject, body_snippet):
-    """Fast, lightweight classification to stop spam/promos before scraping links."""
+def call_gemini_with_rate_limit(prompt, use_json=False):
+    """Calls Gemini and pauses for 15 seconds to strictly respect the 5 RPM ceiling."""
+    try:
+        model = genai.GenerativeModel("gemini-2.5-flash")
+        
+        # Enable native JSON mode if requested
+        config = {"response_mime_type": "application/json"} if use_json else {}
+        
+        response = model.generate_content(prompt, generation_config=config)
+        print("API Call complete. Sleeping 15 seconds to respect the 5 RPM rate limit...")
+        time.sleep(15)
+        return response.text.strip()
+    except Exception as e:
+        print(f"Error calling Gemini: {e}")
+        print("Sleeping 15 seconds before continuing...")
+        time.sleep(15)
+        return f"Error: {str(e)}"
+
+def batch_screen_emails(emails_list):
+    """Sends all email metadata to Gemini in ONE single batch call to save daily RPD quota."""
+    if not emails_list:
+        return {}
+
+    formatted_emails = ""
+    for idx, em in enumerate(emails_list):
+        formatted_emails += (
+            f"--- EMAIL ID: {idx} ---\n"
+            f"SENDER: {em['sender']}\n"
+            f"SUBJECT: {em['subject']}\n"
+            f"SNIPPET: {em['snippet'][:600]}\n\n"
+        )
+
     prompt = (
-        f"SENDER: {sender}\n"
-        f"SUBJECT: {subject}\n"
-        f"SNIPPET: {body_snippet[:800]}\n\n"
-        "--- INSTRUCTIONS ---\n"
-        "Determine if this email is a valuable news update, industry newsletter, or market brief belonging to these categories:\n"
+        "You are an email screening assistant. Review the list of emails below and decide "
+        "which ones are high-value newsletters, news updates, or market briefs belonging to these categories:\n"
         "  - Venture Capital & Startups\n"
         "  - Financial Markets & Economics\n"
         "  - Marketing, Growth & D2C\n"
         "  - Tech Infrastructure & Operations\n\n"
-        "If it is promotional spam, an ad, a transactional receipt (billing/order confirmation), a social notification (LinkedIn/Twitter), personal email, or unrelated noise, respond with exactly 'IGNORE'.\n"
-        "If it is a valid newsletter or news update that fits our categories, respond with exactly 'PROCESS'."
+        "Promotional spam, ads, transactional receipts (billing/order confirmations), social updates (LinkedIn/Twitter), "
+        "personal emails, and general noise must be marked as 'IGNORE'.\n\n"
+        f"{formatted_emails}"
+        "--- INSTRUCTIONS ---\n"
+        "Respond strictly in this JSON format. Do not write any markdown formatting wrappers or conversational text. "
+        "Provide exactly this JSON structure:\n"
+        "{\n"
+        '  "decisions": [\n'
+        '    {"id": 0, "decision": "PROCESS"},\n'
+        '    {"id": 1, "decision": "IGNORE"}\n'
+        "  ]\n"
+        "}"
     )
+
+    print(f"Batch screening {len(emails_list)} email(s) in a single API request...")
+    response_text = call_gemini_with_rate_limit(prompt, use_json=True)
+    
+    decisions_map = {}
     try:
-        # Upgraded to current stable workhorse model gemini-2.5-flash
-        model = genai.GenerativeModel("gemini-2.5-flash")
-        response = model.generate_content(prompt)
-        decision = response.text.strip().upper()
-        return "PROCESS" in decision
+        data = json.loads(response_text)
+        for item in data.get("decisions", []):
+            decisions_map[int(item["id"])] = item["decision"]
     except Exception as e:
-        print(f"Error in pre-filtering: {e}")
-        return True # Fallback to True to avoid missing emails on API hiccups
+        print(f"Failed to parse batch JSON response: {e}. Defaulting to PROCESS for safety.")
+        for idx in range(len(emails_list)):
+            decisions_map[idx] = "PROCESS"
+            
+    return decisions_map
 
 def extract_valid_links(text_body, html_body):
     urls = []
@@ -152,31 +197,167 @@ def analyze_with_gemini(sender, subject, email_body, scraped_data):
         f"EMAIL_BODY:\n{email_body}\n\n"
         f"{scraped_context}"
         "--- INSTRUCTIONS ---\n"
-        "Using BOTH the email text AND the external crawled pages provided above, construct a deep, synthesized Markdown briefing in the following structure:\n\n"
-        "### [MECE Category]\n"
-        "**Subject**: [Subject]\n"
-        "**Sender**: [Sender]\n"
-        "**Summary & Additional Context**: [Synthesize a rich 1-2 paragraph briefing. Crucially, merge the email content with the extra details found in the scraped pages. Elaborate on details, background context, or developments NOT explained in the email itself.]\n"
-        "**Key Metrics & Data Points**: [Exhaustive bullet list of financial amounts, valuations, growth rates, percentages, or transaction specs discovered across the email and links.]\n"
-        "**Key Entities & Insights**: [List major companies/people mentioned. Provide a 1-sentence analytical value-add for each based on the crawled context.]\n"
-        "**Scraped Sources Checked**: [List of URLs used for this deep dive]"
+        "Analyze both the email and scraped pages. You must output a single JSON object matching this schema exactly:\n"
+        "{\n"
+        '  "category": "Venture Capital & Startups" | "Financial Markets & Economics" | "Marketing, Growth & D2C" | "Tech Infrastructure & Operations",\n'
+        '  "summary": "Synthesize a rich 1-2 paragraph deep briefing. Merge details from both the email and the crawled sources. Highlight background contexts, market trends, or hidden operational facts NOT directly explained in the short email text.",\n'
+        '  "metrics": [\n'
+        '    "Detailed metric 1 (e.g. Funding round amounts, valuation steps, growth rate percentages)",\n'
+        '    "Detailed metric 2"\n'
+        '  ],\n'
+        '  "insights": [\n'
+        '    {"entity": "Company or Key Person Name", "value_add": "1-sentence highly specific analytical value-add based on crawled contexts"}\n'
+        '  ],\n'
+        '  "sources": ["URL 1", "URL 2"]\n'
+        "}"
     )
 
-    try:
-        # Upgraded to current stable workhorse model gemini-2.5-flash
-        model = genai.GenerativeModel("gemini-2.5-flash")
-        response = model.generate_content(prompt)
-        return response.text.strip()
-    except Exception as e:
-        return f"Error processing with Gemini API: {str(e)}"
+    return call_gemini_with_rate_limit(prompt, use_json=True)
 
-def send_digest_email(subject, text_content):
+def build_html_template(categories_data):
+    """Compiles structured JSON data into an elegant, responsive HTML table."""
+    date_str = datetime.date.today().strftime("%B %d, %Y")
+    
+    # Category color coding mappings (Slate Blue, Emerald Green, Rich Purple, Deep Teal)
+    colors = {
+        "Venture Capital & Startups": {"primary": "#4f46e5", "light": "#f5f3ff"},
+        "Financial Markets & Economics": {"primary": "#059669", "light": "#ecfdf5"},
+        "Marketing, Growth & D2C": {"primary": "#7c3aed", "light": "#faf5ff"},
+        "Tech Infrastructure & Operations": {"primary": "#0d9488", "light": "#f0fdfa"},
+        "Other News": {"primary": "#475569", "light": "#f8fafc"}
+    }
+
+    html_content = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    </head>
+    <body style="font-family: 'Inter', Arial, sans-serif; margin: 0; padding: 0; background-color: #f8fafc; color: #1e293b;">
+        <div style="max-width: 950px; margin: 20px auto; padding: 15px; background-color: #ffffff; border-radius: 8px; box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.05);">
+            
+            <div style="background-color: #0f172a; border-radius: 6px; padding: 24px; text-align: center; margin-bottom: 25px;">
+                <h1 style="color: #ffffff; margin: 0; font-size: 24px; letter-spacing: -0.5px;">Scouting & Research Digest</h1>
+                <p style="color: #94a3b8; margin: 6px 0 0 0; font-size: 14px;">Market & Venture Intelligence • {date_str}</p>
+            </div>
+    """
+
+    for cat_name, items in categories_data.items():
+        if not items:
+            continue
+            
+        theme = colors.get(cat_name, colors["Other News"])
+        
+        html_content += f"""
+        <div style="margin-bottom: 40px; border: 1px solid #e2e8f0; border-radius: 6px; overflow: hidden;">
+            <div style="background-color: {theme['primary']}; padding: 12px 18px; color: #ffffff;">
+                <h2 style="margin: 0; font-size: 16px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px;">{cat_name}</h2>
+            </div>
+            <table style="width: 100%; border-collapse: collapse; text-align: left; table-layout: fixed;">
+                <thead>
+                    <tr style="background-color: #f1f5f9; border-bottom: 1px solid #e2e8f0; font-size: 12px; font-weight: 600; color: #475569;">
+                        <th style="padding: 12px 16px; width: 22%;">Subject / Sender</th>
+                        <th style="padding: 12px 16px; width: 44%;">Summary & Deep Context</th>
+                        <th style="padding: 12px 16px; width: 17%;">Metrics & Data</th>
+                        <th style="padding: 12px 16px; width: 17%;">Entities & Value-Add</th>
+                    </tr>
+                </thead>
+                <tbody>
+        """
+
+        for idx, item in enumerate(items):
+            row_bg = "#ffffff" if idx % 2 == 0 else "#f8fafc"
+            
+            # Formulate source badges
+            source_html = ""
+            if item['sources']:
+                source_html += "<div style='margin-top: 10px; font-size: 11px;'>"
+                for s_idx, src in enumerate(item['sources'], 1):
+                    source_html += f"""
+                    <span style="display: inline-block; background-color: #e2e8f0; padding: 2px 6px; border-radius: 4px; margin-right: 5px; margin-bottom: 4px;">
+                        <a href="{src}" target="_blank" style="color: #475569; text-decoration: none; font-weight: 500;">Source #{s_idx}</a>
+                    </span>
+                    """
+                source_html += "</div>"
+
+            # Formulate metrics bullet list
+            metrics_html = "<ul style='margin: 0; padding-left: 14px; font-size: 12px; line-height: 1.4; color: #334155;'>"
+            for met in item['metrics']:
+                metrics_html += f"<li style='margin-bottom: 4px;'>{met}</li>"
+            metrics_html += "</ul>" if item['metrics'] else "<span style='color: #94a3b8; font-size: 11px;'>No metrics found</span>"
+
+            # Formulate entity/insights bullets
+            insights_html = "<div style='font-size: 12px; line-height: 1.4; color: #334155;'>"
+            for ins in item['insights']:
+                insights_html += f"<div style='margin-bottom: 6px;'><strong>{ins.get('entity', '')}</strong>: <span style='color:#475569;'>{ins.get('value_add', '')}</span></div>"
+            insights_html += "</div>" if item['insights'] else "<span style='color: #94a3b8; font-size: 11px;'>None flagged</span>"
+
+            html_content += f"""
+            <tr style="background-color: {row_bg}; border-bottom: 1px solid #f1f5f9; vertical-align: top; font-size: 13px;">
+                <td style="padding: 16px; word-wrap: break-word;">
+                    <div style="font-weight: 600; color: #0f172a; margin-bottom: 4px; line-height: 1.3;">{item['subject']}</div>
+                    <div style="font-size: 11px; color: #64748b;">{item['sender']}</div>
+                </td>
+                
+                <td style="padding: 16px; line-height: 1.5; color: #334155; word-wrap: break-word;">
+                    {item['summary']}
+                    {source_html}
+                </td>
+                
+                <td style="padding: 16px; word-wrap: break-word;">
+                    {metrics_html}
+                </td>
+                
+                <td style="padding: 16px; word-wrap: break-word;">
+                    {insights_html}
+                </td>
+            </tr>
+            """
+
+        html_content += """
+                </tbody>
+            </table>
+        </div>
+        """
+
+    html_content += """
+        </div>
+    </body>
+    </html>
+    """
+    return html_content
+
+def build_plaintext_fallback(categories_data):
+    """Clean text-only fallback if an email client restricts HTML rendering."""
+    fallback_text = "DAILY SCUTTING DIGEST\n====================\n\n"
+    for cat_name, items in categories_data.items():
+        if not items:
+            continue
+        fallback_text += f"\n=== {cat_name.upper()} ===\n\n"
+        for item in items:
+            fallback_text += f"Subject: {item['subject']}\nSender: {item['sender']}\n"
+            fallback_text += f"Summary: {item['summary']}\n"
+            fallback_text += f"Metrics:\n"
+            for met in item['metrics']:
+                fallback_text += f" - {met}\n"
+            fallback_text += "Entities & Insights:\n"
+            for ins in item['insights']:
+                fallback_text += f" * {ins.get('entity', '')}: {ins.get('value_add', '')}\n"
+            fallback_text += f"Sources: {', '.join(item['sources'])}\n"
+            fallback_text += "-----------------------------------------\n"
+    return fallback_text
+
+def send_digest_email(html_content, text_content):
     print("Preparing to send daily digest email...")
-    msg = MIMEMultipart()
+    msg = MIMEMultipart('alternative')
     msg['From'] = EMAIL_ADDRESS
     msg['To'] = EMAIL_ADDRESS
-    msg['Subject'] = subject
+    msg['Subject'] = "Daily VC & Markets Scouting Digest 🚀"
+    
+    # Attach plain-text and HTML counterparts
     msg.attach(MIMEText(text_content, 'plain', 'utf-8'))
+    msg.attach(MIMEText(html_content, 'html', 'utf-8'))
 
     try:
         server = smtplib.SMTP("smtp.gmail.com", 587)
@@ -184,7 +365,7 @@ def send_digest_email(subject, text_content):
         server.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
         server.sendmail(EMAIL_ADDRESS, EMAIL_ADDRESS, msg.as_string())
         server.close()
-        print("Success! Digest email sent to your inbox.")
+        print("Success! Table structured digest sent to your inbox.")
     except Exception as e:
         print(f"Failed to send email digest: {e}")
 
@@ -214,8 +395,8 @@ def main():
             print(f"⚠️ Backlog detected! Limiting this run to the {LIMIT} most recent emails.")
             mail_ids = mail_ids[-LIMIT:]
 
-        compiled_briefs = []
-
+        # Pre-load metadata for batch screening
+        emails_to_evaluate = []
         for mail_id in mail_ids:
             res, msg_data = mail.fetch(mail_id, "(RFC822)")
             for response_part in msg_data:
@@ -223,41 +404,84 @@ def main():
                     msg = email.message_from_bytes(response_part[1])
                     subject = clean_header(msg["Subject"])
                     sender = clean_header(msg["From"])
-                    
                     text_body, html_body = get_email_content(msg)
-                    raw_content_to_show = text_body if text_body else "[HTML Content Only]"
-                    print(f"\nProcessing: '{subject}' from {sender}...")
-
-                    # Metadata Check
-                    snippet = raw_content_to_show[:1000]
-                    if not is_valuable_newsletter(sender, subject, snippet):
-                        print("👉 Smart Guard: Promotional spam, alert, or social mail detected. Skipping scrape.")
-                        mail.store(mail_id, "+FLAGS", "\\Seen")
-                        continue
-
-                    print("👉 Smart Guard: Verified as high-value news. Commencing link extraction...")
-
-                    # Deep Dive / Scrape
-                    discovered_links = extract_valid_links(text_body, html_body)
+                    raw_content = text_body if text_body else "[HTML Content]"
                     
-                    scraped_data = {}
-                    if discovered_links:
-                        print(f"Discovered {len(discovered_links)} valid link(s). Scraping top 3...")
-                        for link in discovered_links[:3]:
-                            scraped_data[link] = scrape_url_content(link)
+                    emails_to_evaluate.append({
+                        'id_idx': len(emails_to_evaluate),
+                        'mail_id': mail_id,
+                        'sender': sender,
+                        'subject': subject,
+                        'snippet': raw_content,
+                        'html_body': html_body,
+                        'msg': msg
+                    })
 
-                    # Summarize
-                    analysis = analyze_with_gemini(sender, subject, raw_content_to_show, scraped_data)
-                    print("👉 Successfully generated deep brief.")
-                    compiled_briefs.append(analysis)
-                    mail.store(mail_id, "+FLAGS", "\\Seen")
+        # --- SMART BATCH SCREENING (Exactly 1 API Call) ---
+        decisions_map = batch_screen_emails(emails_to_evaluate)
+        
+        # Categorized data store
+        categories_data = {
+            "Venture Capital & Startups": [],
+            "Financial Markets & Economics": [],
+            "Marketing, Growth & D2C": [],
+            "Tech Infrastructure & Operations": [],
+            "Other News": []
+        }
+        
+        has_valuable_data = False
+
+        # Process filtered results
+        for em in emails_to_evaluate:
+            mail_id = em['mail_id']
+            decision = decisions_map.get(em['id_idx'], "IGNORE")
+            
+            if decision == "IGNORE":
+                print(f"👉 Smart Guard: Email '{em['subject']}' classified as IGNORE. Skipping.")
+                mail.store(mail_id, "+FLAGS", "\\Seen")
+                continue
+            
+            print(f"\n👉 Processing high-value news: '{em['subject']}' from {em['sender']}...")
+            
+            # Extract links and deep scrape
+            discovered_links = extract_valid_links(em['snippet'], em['html_body'])
+            scraped_data = {}
+            if discovered_links:
+                print(f"Discovered {len(discovered_links)} link(s). Scraping top 3...")
+                for link in discovered_links[:3]:
+                    scraped_data[link] = scrape_url_content(link)
+
+            # Analyze (Calls Gemini using strict JSON validation)
+            analysis_raw = analyze_with_gemini(em['sender'], em['subject'], em['snippet'], scraped_data)
+            
+            try:
+                data = json.loads(analysis_raw)
+                target_cat = data.get("category", "Other News")
+                if target_cat not in categories_data:
+                    target_cat = "Other News"
+                
+                categories_data[target_cat].append({
+                    'subject': em['subject'],
+                    'sender': em['sender'],
+                    'summary': data.get("summary", "[No summary parsed]"),
+                    'metrics': data.get("metrics", []),
+                    'insights': data.get("insights", []),
+                    'sources': data.get("sources", [])
+                })
+                has_valuable_data = True
+                print("👉 Successfully parsed analysis JSON and added to digest.")
+                mail.store(mail_id, "+FLAGS", "\\Seen")
+            except Exception as e:
+                print(f"👉 Error processing JSON mapping output: {e}. Output was:\n{analysis_raw}")
 
         mail.close()
         mail.logout()
 
-        if compiled_briefs:
-            master_digest = "\n\n=========================================\n\n".join(compiled_briefs)
-            send_digest_email("Daily VC & Markets Scouting Digest 🚀", master_digest)
+        if has_valuable_data:
+            # Build HTML tables and text fallback
+            html_email = build_html_template(categories_data)
+            text_email = build_plaintext_fallback(categories_data)
+            send_digest_email(html_email, text_email)
         else:
             print("No actionable news found in the last 24 hours. No digest email sent.")
 
