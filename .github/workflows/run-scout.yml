@@ -2,9 +2,10 @@ name: Run Email Scout
 
 on:
   schedule:
-    # Runs everyday at 8:00 AM UTC (1:30 PM Indian Standard Time)
-    - cron: '30 14 * * *'
-  workflow_dispatch: # This adds the manual "play" button so you can run it whenever you want
+    # Runs everyday at 4:23 PM UTC (which is exactly 9:53 PM IST)
+    # This off-peak timing ensures GitHub triggers your run with minimal queue delay
+    - cron: '23 16 * * *'
+  workflow_dispatch: # Keeps the manual "Run workflow" button active just in case
 
 jobs:
   run-scout:
@@ -28,5 +29,4 @@ jobs:
           EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           IMAP_SERVER: "imap.gmail.com"
-        # We point this exactly to your file name: Email-ScraperCode
         run: python Email-ScraperCode
