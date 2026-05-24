@@ -109,18 +109,18 @@ def batch_screen_emails(emails_list):
             f"SNIPPET: {em['snippet'][:200].strip()}\n\n" # Ultra-tight truncation for input tokens
         )
 
-    prompt = (
-        "You are an email screening assistant. Review the list of emails below and identify "
-        "which ones are high-value newsletters, news updates, or market briefs belonging to these categories:\n"
-        "  - Venture Capital & Startups\n"
-        "  - Financial Markets & Economics\n"
-        "  - Marketing, Growth & D2C\n"
-        "  - Tech Infrastructure & Operations\n\n"
-        "Strictly ignore promotional spam, ads, transactional receipts (billing/order confirmations), social updates (LinkedIn/Twitter), "
-        "security alerts, personal emails, and general noise.\n\n"
+        prompt = (
+        "You are an email screening assistant. Review the list of emails below. "
+        "Your goal is to identify any high-value newsletter updates, news summaries, tech briefs, "
+        "market reports, startup profiles, or industry insights.\n\n"
+        "CRITICAL: Be highly permissive. If an email contains general business trends, macroeconomics, "
+        "marketing case studies, tech stack operations, startup funding, or global industry updates, "
+        "you MUST mark it as 'PROCESS'.\n\n"
+        "Strictly mark as 'IGNORE' ONLY true noise: promotional product ads, transactional billing receipts, "
+        "personal 1-on-1 conversations, or automated security/password alerts.\n\n"
         f"{formatted_emails}"
         "--- INSTRUCTIONS ---\n"
-        "Respond strictly in JSON format. Do not write markdown wrappers or conversational intro text. "
+        "Respond strictly in JSON format. Do not write markdown formatting wrappers or conversational text. "
         "Provide exactly this JSON structure listing ONLY the IDs of emails that must be processed. If none, return an empty array:\n"
         "{\n"
         '  "process_ids": [1, 4]\n'
