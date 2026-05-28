@@ -76,10 +76,18 @@ def get_email_content(msg):
 def clean_header(header_val):
     if not header_val:
         return "Unknown"
+    
     decoded, encoding = decode_header(header_val)[0]
     if isinstance(decoded, bytes):
-        return decoded.decode(encoding or "utf-8", errors="ignore")
+        try:
+            # Try to decode with the provided encoding
+            return decoded.decode(encoding or "utf-8", errors="ignore")
+        except LookupError:
+            # FIXED: If the email has a garbage encoding like "unknown-8bit", force standard UTF-8
+            return decoded.decode("utf-8", errors="ignore")
+            
     return decoded
+
 
 def call_gemini_with_rate_limit(prompt, use_json=False):
     """Calls Gemini and pauses for 15 seconds to respect the 5 RPM ceiling."""
