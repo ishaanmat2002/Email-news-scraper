@@ -109,12 +109,15 @@ def batch_screen_emails(emails_list):
             f"SNIPPET: {em['snippet'][:200].strip()}\n\n"
         )
 
-    # FIXED: Prompt block moved cleanly OUTSIDE the loop so it gathers all data
+    #   # FIXED: Added an explicit instruction forcing Gemini to ignore duplicate/historical context
     prompt = (
         "You are an email screening assistant. Review the list of emails below. "
         "Your goal is to identify any high-value newsletter updates, news summaries, tech briefs, "
         "market reports, startup profiles, or industry insights.\n\n"
-        "CRITICAL: Be highly permissive. If an email contains general business trends, macroeconomics, "
+        "CRITICAL FORWARD COMPATIBILITY DIRECTION: Evaluate each email purely based on its subject and snippet content. "
+        "Do NOT skip an email simply because you may have reviewed an identical subject line or sender in a previous run today. "
+        "Treat this execution as a completely fresh, isolated run.\n\n"
+        "CRITICAL CATEGORY FILTERING: Be highly permissive. If an email contains general business trends, macroeconomics, "
         "marketing case studies, tech stack operations, startup funding, or global industry updates, "
         "you MUST mark it as 'PROCESS'.\n\n"
         "Strictly mark as 'IGNORE' ONLY true noise: promotional product ads, transactional billing receipts, "
@@ -127,6 +130,7 @@ def batch_screen_emails(emails_list):
         '  "process_ids": [1, 4]\n'
         "}"
     )
+
 
     print(f"Batch screening {len(emails_list)} email(s) in a single API request...")
     response_text = call_gemini_with_rate_limit(prompt, use_json=True)
