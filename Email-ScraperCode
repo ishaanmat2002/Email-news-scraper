@@ -106,10 +106,11 @@ def batch_screen_emails(emails_list):
             f"ID: {idx}\n"
             f"SENDER: {em['sender']}\n"
             f"SUBJECT: {em['subject']}\n"
-            f"SNIPPET: {em['snippet'][:200].strip()}\n\n" # Ultra-tight truncation for input tokens
+            f"SNIPPET: {em['snippet'][:200].strip()}\n\n"
         )
 
-        prompt = (
+    # FIXED: Prompt block moved cleanly OUTSIDE the loop so it gathers all data
+    prompt = (
         "You are an email screening assistant. Review the list of emails below. "
         "Your goal is to identify any high-value newsletter updates, news summaries, tech briefs, "
         "market reports, startup profiles, or industry insights.\n\n"
@@ -383,13 +384,11 @@ def main():
 
         print(f"Found {len(mail_ids)} email(s) in the last 24 hours.")
         
-        # Generous limit set to 100 to catch everything from your 24h window
         LIMIT = 100
         if len(mail_ids) > LIMIT:
             print(f"⚠️ Extreme backlog detected! Limiting this run to the {LIMIT} most recent emails.")
             mail_ids = mail_ids[-LIMIT:]
 
-        # Pre-load metadata for batch screening
         emails_to_evaluate = []
         for mail_id in mail_ids:
             res, msg_data = mail.fetch(mail_id, "(RFC822)")
@@ -411,7 +410,6 @@ def main():
                         'msg': msg
                     })
 
-        # Smart Batch Screening (Exactly 1 API Call for all 72+ emails)
         process_ids = batch_screen_emails(emails_to_evaluate)
         
         categories_data = {
@@ -424,19 +422,16 @@ def main():
         
         has_valuable_data = False
 
-        # Process filtered results
         for em in emails_to_evaluate:
             mail_id = em['mail_id']
             idx = em['id_idx']
             
-            # Silently ignore the spam to keep your Actions logs clean and fast
             if idx not in process_ids:
                 mail.store(mail_id, "+FLAGS", "\\Seen")
                 continue
             
             print(f"\n👉 Processing high-value news: '{em['subject']}' from {em['sender']}...")
             
-            # Extract links and deep scrape
             discovered_links = extract_valid_links(em['snippet'], em['html_body'])
             scraped_data = {}
             if discovered_links:
@@ -444,11 +439,9 @@ def main():
                 for link in discovered_links[:3]:
                     scraped_text = scrape_url_content(link)
                     
-                    # Ignore Cloudflare blocks locally, don't pass bad content to Gemini
                     if not scraped_text.startswith("[") and "Cloudflare" not in scraped_text:
                         scraped_data[link] = scraped_text
 
-            # Analyze (Calls Gemini using JSON)
             analysis_raw = analyze_with_gemini(em['sender'], em['subject'], em['snippet'], scraped_data)
             
             try:
