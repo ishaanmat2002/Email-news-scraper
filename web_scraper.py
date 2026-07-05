@@ -2,6 +2,7 @@ import requests
 from bs4 import BeautifulSoup
 import google.generativeai as genai
 import os
+import time
 from datetime import datetime, timedelta
 import re
 import smtplib
@@ -32,7 +33,37 @@ SOURCES = {
         "name": "Entrackr"
     }
 }
-
+def analyze_with_pro(combined_raw_news):
+    if len(combined_raw_news.strip()) < 100:
+        return None
+        
+    print("\n🧠 Piping payload to Gemini for deduplication and live web verification...")
+    genai.configure(api_key=os.environ.get("GEMINI_API_KEY"))
+    
+    model = genai.GenerativeModel(
+        model_name='gemini-2.5-pro',
+        tools='google_search_retrieval' 
+    )
+    
+    prompt = f"""
+    You are an elite venture capital analyst running an automated deal flow desk.
+    
+    Raw Scraped Text Data (Last 3 Days):
+    {combined_raw_news}
+    
+    Execution Protocol:
+    1. FILTER: Extract only news relevant to Indian startup funding rounds, M&A, and broader macroeconomic themes.
+    2. DEDUPLICATE: Cross-reference the entries. If multiple sources report the same deal, merge the details and drop duplicates.
+    3. SUBSTANTIATE: Use your live Google Search tool to look up recent press releases to fill in missing critical details (specific round amount, lead venture firms, valuation).
+    4. SUMMARIZE: Provide a 2-liner on the business model for each company.
+    5. FORMAT: Output a clean, beautifully formatted Markdown Investment Brief. Group into 'Deals & Funding' and 'Macro & Markets'. Use bullet points for easy reading.
+    """
+    
+    # RATE LIMIT PACING: Wait 30 seconds before sending to Pro model
+    time.sleep(30)
+    
+    response = model.generate_content(prompt)
+    return response.text
 def get_last_scraped_headline(memory_file):
     if os.path.exists(memory_file):
         with open(memory_file, "r") as file:
@@ -149,9 +180,7 @@ def scrape_source(source_name, config):
         
     return scraped_text
 
-def process_and_deduplicate(combined_raw_news):
-    if len(combined_raw_news.strip()) < 100:
-        return None
+
         
     print("\n🧠 Piping payload to Gemini for deduplication and live web verification...")
     genai.configure(api_key=os.environ.get("GEMINI_API_KEY"))
@@ -213,7 +242,7 @@ if __name__ == "__main__":
     for source, config in SOURCES.items():
         master_payload += scrape_source(source, config)
         
-    report = process_and_deduplicate(master_payload)
+    report = analyze_with_pro(master_payload)
     
     if report:
         print("\n" + "="*60)
