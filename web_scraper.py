@@ -157,7 +157,7 @@ def process_and_deduplicate(combined_raw_news):
     genai.configure(api_key=os.environ.get("GEMINI_API_KEY"))
     
     model = genai.GenerativeModel(
-        model_name='gemini-1.5-pro',
+        model_name='gemini-2.5-pro',
         tools='google_search_retrieval' 
     )
     
