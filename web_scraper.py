@@ -15,20 +15,17 @@ MAX_ARTICLES_PER_SITE = 25
 EMAIL_ADDRESS = os.environ.get("EMAIL_ADDRESS")
 EMAIL_PASSWORD = os.environ.get("EMAIL_PASSWORD")
 
-# FIXED ENTRACKR URL STRINGS
+# Source references
 SOURCES = {
     "ipo_platform": {
-        "url_base": "https://www.ipoplatform.com/Funding-news?page=",
         "memory_file": "last_headline_ipo.txt",
         "name": "IPOPlatform"
     },
     "yourstory": {
-        "url_base": "https://yourstory.com/category/news?page=",
         "memory_file": "last_headline_ys.txt",
         "name": "YourStory"
     },
     "entrackr": {
-        "url_base": "https://entrackr.com/news/page/",
         "memory_file": "last_headline_entrackr.txt",
         "name": "Entrackr"
     }
@@ -60,7 +57,7 @@ def parse_flexible_date(date_string):
 def scrape_source(source_name, config):
     last_scraped_headline = get_last_scraped_headline(config["memory_file"])
     
-    # FIXED HEADERS: Complete desktop emulation string stops the 403 Forbidden on IPOPlatform
+    # Advanced Headers to bypass 403 Forbidden on IPOPlatform
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
@@ -76,23 +73,34 @@ def scrape_source(source_name, config):
     print(f"\n🚀 Scouting {config['name']}...")
     
     while articles_processed < MAX_ARTICLES_PER_SITE:
-        # FIXED PAGINATION ROUTING FOR ENTRACKR
-        if source_name == "entrackr":
-            url = f"{config['url_base']}{current_page}/"
+        # BULLETPROOF URL ROUTING: Clean Base URL for Page 1, standard pagination for Page 2+
+        if current_page == 1:
+            if source_name == "ipo_platform":
+                url = "https://www.ipoplatform.com/Funding-news"
+            elif source_name == "yourstory":
+                url = "https://yourstory.com/category/news"
+            elif source_name == "entrackr":
+                url = "https://entrackr.com/news"
         else:
-            url = f"{config['url_base']}{current_page}"
+            if source_name == "ipo_platform":
+                url = f"https://www.ipoplatform.com/Funding-news?page={current_page}"
+            elif source_name == "yourstory":
+                url = f"https://yourstory.com/category/news?page={current_page}"
+            elif source_name == "entrackr":
+                url = f"https://entrackr.com/news/page/{current_page}/"
             
         try:
-            res = requests.get(url, headers=headers, timeout=15)
-            res.raise_for_status()
-            soup = BeautifulSoup(res.text, 'html.parser')
+            response = requests.get(url, headers=headers, timeout=15)
+            response.raise_for_status()
+            soup = BeautifulSoup(response.text, 'html.parser')
             
             articles = soup.find_all(['div', 'article', 'li'], class_=lambda c: c and any(x in c.lower() for x in ['news', 'post', 'card', 'item']))
             if not articles: break
-            
+                
             valid_page_articles = 0
             for article in articles:
                 if articles_processed >= MAX_ARTICLES_PER_SITE: break
+                
                 headline_elem = article.find(['h2', 'h3', 'a'], class_=lambda c: c and ('title' in c.lower() or 'heading' in c.lower()))
                 if not headline_elem: continue
                 
@@ -103,29 +111,32 @@ def scrape_source(source_name, config):
                         save_last_headline(config["memory_file"], first_headline_of_run)
                     return scraped_text
                     
-                if not first_headline_of_run: 
+                if first_headline_of_run is None:
                     first_headline_of_run = headline_text
                 
                 scraped_text += f"\n[ENTRY START]\n{headline_text}\n{article.get_text(separator=' ', strip=True)}\n[ENTRY END]\n"
                 articles_processed += 1
                 valid_page_articles += 1
-                
+            
             if valid_page_articles == 0: break
             current_page += 1
-        except Exception as e: 
+            
+        except Exception as e:
             print(f"   Error navigating {config['name']} page {current_page}: {e}")
             break
-    
-    if first_headline_of_run: save_last_headline(config["memory_file"], first_headline_of_run)
+
+    if first_headline_of_run:
+        save_last_headline(config["memory_file"], first_headline_of_run)
+        
     return scraped_text
 
 def analyze_with_pro(combined_raw_news):
     if len(combined_raw_news.strip()) < 100: return None
         
-    print("\n🧠 Piping payload to Gemini (Optimized Flash Model)...")
+    print("\n🧠 Piping payload to Gemini (Optimized Flash Engine)...")
     genai.configure(api_key=os.environ.get("GEMINI_API_KEY"))
     
-    # FIXED MODEL STRATEGY: gemini-2.5-flash allows Grounded Search without daily rate-limit timeouts
+    # Flash model handles web search grounding efficiently without breaking free-tier rate limits
     model = genai.GenerativeModel(model_name='gemini-2.5-flash', tools='google_search_retrieval')
     
     prompt = f"""
@@ -137,12 +148,12 @@ def analyze_with_pro(combined_raw_news):
     Execution Protocol:
     1. FILTER: Extract only news relevant to Indian startup funding rounds, M&A, and broader macroeconomic themes.
     2. DEDUPLICATE: Cross-reference the entries. If multiple sources report the same deal, merge the details and drop duplicates.
-    3. SUBSTANTIATE: Use your live Google Search tool to look up recent press releases to fill in missing critical details (specific round amount, lead venture firms, valuation).
+    3. SUBSTANTIATE: Use your live Google Search tool to look up recent press releases to fill in missing critical details.
     4. SUMMARIZE: Provide a 2-liner on the business model for each company.
     5. FORMAT: Output a clean, beautifully formatted Markdown Investment Brief. Group into 'Deals & Funding' and 'Macro & Markets'. Use bullet points for easy reading.
     """
     
-    time.sleep(10) # Minimal padding for Flash
+    time.sleep(10) # Pacing
     return model.generate_content(prompt).text
 
 def send_email_report(markdown_content):
