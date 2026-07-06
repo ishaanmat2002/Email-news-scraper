@@ -134,7 +134,7 @@ def analyze_with_pro(combined_raw_news):
     if len(combined_raw_news.strip()) < 100: return None
         
     print("\n🧠 Piping payload to Gemini (Optimized Flash Engine)...")
-    genai.configure(api_key=os.environ.get("GEMINI_API_KEY"))
+    genai.configure(api_key=os.environ.get("GEMINI_API_KEY_WEB"))
     
     # Flash model handles web search grounding efficiently without breaking free-tier rate limits
     model = genai.GenerativeModel(model_name='gemini-2.5-flash', tools='google_search_retrieval')
@@ -179,7 +179,7 @@ def send_email_report(markdown_content):
         print(f"Failed to send email: {e}")
 
 if __name__ == "__main__":
-    if not EMAIL_ADDRESS or not EMAIL_PASSWORD or not os.environ.get("GEMINI_API_KEY"):
+    if not EMAIL_ADDRESS or not EMAIL_PASSWORD or not os.environ.get("GEMINI_API_KEY_WEB"):
         print("Missing environment variables.")
         exit(1)
         
