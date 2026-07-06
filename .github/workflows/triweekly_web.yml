@@ -16,7 +16,7 @@ jobs:
         env:
           EMAIL_ADDRESS: ${{ secrets.EMAIL_ADDRESS }}
           EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_API_KEY_WEB: ${{ secrets.GEMINI_API_KEY_WEB }}
         run: python web_scraper.py
       - name: Commit Memory
         run: |
