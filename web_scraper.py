@@ -155,7 +155,7 @@ def analyze_with_pro(combined_raw_news):
     
     # 2. Execute with the new v1 API format and Search Tool
     response = client.models.generate_content(
-        model='gemini-2.5-flash',
+        model='gemini-3.5-flash',
         contents=prompt,
         config=types.GenerateContentConfig(
             tools=[types.Tool(google_search=types.GoogleSearch())]
