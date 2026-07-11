@@ -148,7 +148,7 @@ def analyze_with_pro(combined_raw_news):
     Execution Protocol:
     1. FILTER: Extract only news relevant to Indian startup funding rounds, M&A, and broader macroeconomic themes.
     2. DEDUPLICATE: Cross-reference the entries. If multiple sources report the same deal, merge the details and drop duplicates.
-    3. SUBSTANTIATE: Use your live Google Search tool to look up recent press releases to fill in missing critical details.
+    3. SUBSTANTIATE: Only if critical details (like funding amount or lead investor) are missing from the raw text for a major deal, use your Google Search tool to check for a primary press release. Keep search queries to a minimum.
     4. SUMMARIZE: Provide a 2-liner on the business model for each company.
     5. FORMAT: Output a clean, beautifully formatted Markdown Investment Brief. Group into 'Deals & Funding' and 'Macro & Markets'. Use bullet points for easy reading.
     """
