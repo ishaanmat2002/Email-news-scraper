@@ -1,7 +1,6 @@
 import requests
 from bs4 import BeautifulSoup
 from google import genai
-from google.genai import types
 import os
 import time
 from datetime import datetime, timedelta
@@ -16,7 +15,7 @@ MAX_ARTICLES_PER_SITE = 25
 EMAIL_ADDRESS = os.environ.get("EMAIL_ADDRESS")
 EMAIL_PASSWORD = os.environ.get("EMAIL_PASSWORD")
 
-# Source references
+# Source references including new ecosystem targets
 SOURCES = {
     "ipo_platform": {
         "memory_file": "last_headline_ipo.txt",
@@ -29,6 +28,14 @@ SOURCES = {
     "entrackr": {
         "memory_file": "last_headline_entrackr.txt",
         "name": "Entrackr"
+    },
+    "inc42": {
+        "memory_file": "last_headline_inc42.txt",
+        "name": "Inc42"
+    },
+    "indianweb2": {
+        "memory_file": "last_headline_iweb2.txt",
+        "name": "IndianWeb2"
     }
 }
 
@@ -58,7 +65,7 @@ def parse_flexible_date(date_string):
 def scrape_source(source_name, config):
     last_scraped_headline = get_last_scraped_headline(config["memory_file"])
     
-    # Advanced Headers to bypass 403 Forbidden on IPOPlatform
+    # Advanced Headers to bypass 403 Forbidden on heavily protected sites
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
@@ -69,13 +76,23 @@ def scrape_source(source_name, config):
     articles_processed = 0
     scraped_text = f"\n--- RAW DATA FROM: {config['name'].upper()} ---\n"
     first_headline_of_run = None
-    cutoff_date = datetime.now() - timedelta(days=DAYS_LIMIT)
     
     print(f"\n🚀 Scouting {config['name']}...")
     
     while articles_processed < MAX_ARTICLES_PER_SITE:
-        # BULLETPROOF URL ROUTING: Clean Base URL for Page 1, standard pagination for Page 2+
-        if current_page == 1:
+        
+        # 1. THE INFINITE SCROLL BYPASS
+        if source_name in ["inc42", "indianweb2"]:
+            if current_page == 1:
+                if source_name == "inc42":
+                    url = "https://inc42.com/buzz/"
+                else:
+                    url = "https://www.indianweb2.com/search/label/startups"
+            else:
+                break # Stop trying to paginate infinite scroll sites
+
+        # 2. STANDARD PAGINATION RULES
+        elif current_page == 1:
             if source_name == "ipo_platform":
                 url = "https://www.ipoplatform.com/Funding-news"
             elif source_name == "yourstory":
@@ -134,46 +151,42 @@ def scrape_source(source_name, config):
 def analyze_with_pro(combined_raw_news):
     if len(combined_raw_news.strip()) < 100: return None
         
-    print("\n🧠 Piping payload to Gemini (Optimized Flash Engine)...")
+    print("\n🧠 Piping payload to Gemini (Optimized Text Engine)...")
     
-    # 1. Initialize the new SDK Client
+    # Text-Only Client Setup (Bypasses Free Tier Quota Limits)
     client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY_WEB"))
     
     prompt = f"""
     You are an elite venture capital analyst running an automated deal flow desk.
     
-    Raw Scraped Text Data (Last 3 Days):
+    Raw Scraped Text Data:
     {combined_raw_news}
     
     Execution Protocol:
     1. FILTER: Extract only news relevant to Indian startup funding rounds, M&A, and broader macroeconomic themes.
     2. DEDUPLICATE: Cross-reference the entries. If multiple sources report the same deal, merge the details and drop duplicates.
-    3. SUBSTANTIATE: Only if critical details (like funding amount or lead investor) are missing from the raw text for a major deal, use your Google Search tool to check for a primary press release. Keep search queries to a minimum.
+    3. EXTRACT: Rely strictly on the provided text to identify funding amounts, lead investors, and valuations. Do not hallucinate data.
     4. SUMMARIZE: Provide a 2-liner on the business model for each company.
-    5. FORMAT: Output a clean, beautifully formatted Markdown Investment Brief. Group into 'Deals & Funding' and 'Macro & Markets'. Use bullet points for easy reading.
+    5. FORMAT: Output a clean, beautifully formatted Mutually Exclusive, Collectively Exhaustive (MECE) Markdown Investment Brief. Group into 'Deals & Funding' and 'Macro & Markets'. Use bullet points for high-density reading.
     """
     
-    # 2. Execute with the new v1 API format and Search Tool
+    # Standard text-only generation
     response = client.models.generate_content(
         model='gemini-3.5-flash',
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            tools=[types.Tool(google_search=types.GoogleSearch())]
-        )
+        contents=prompt
     )
     
-    time.sleep(10) # Pacing
     return response.text
 
 def send_email_report(markdown_content):
     if not markdown_content: return
-    print("Preparing to dispatch email...")
+    print("\nPreparing to dispatch email...")
     html_content = markdown_content.replace('\n', '<br>').replace('##', '<h2>').replace('#', '<h1>').replace('**', '<b>')
     
     msg = MIMEMultipart('alternative')
     msg['From'] = EMAIL_ADDRESS
     msg['To'] = EMAIL_ADDRESS
-    msg['Subject'] = "🌐 Tri-Weekly Web Deal Flow Intelligence"
+    msg['Subject'] = "🌐 Scaled Daily Web Deal Flow Intelligence"
     msg.attach(MIMEText(markdown_content, 'plain', 'utf-8'))
     msg.attach(MIMEText(html_content, 'html', 'utf-8'))
     
@@ -183,13 +196,13 @@ def send_email_report(markdown_content):
         server.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
         server.sendmail(EMAIL_ADDRESS, EMAIL_ADDRESS, msg.as_string())
         server.close()
-        print("Success! Web digest sent.")
+        print("Success! Expanded Web digest sent to your inbox.")
     except Exception as e:
         print(f"Failed to send email: {e}")
 
 if __name__ == "__main__":
     if not EMAIL_ADDRESS or not EMAIL_PASSWORD or not os.environ.get("GEMINI_API_KEY_WEB"):
-        print("Missing environment variables.")
+        print("Missing environment variables. Check your GitHub Secrets.")
         exit(1)
         
     master_payload = "".join([scrape_source(s, c) for s, c in SOURCES.items()])
@@ -198,4 +211,4 @@ if __name__ == "__main__":
     if report:
         send_email_report(report)
     else:
-        print("No actionable web news found.")
+        print("No actionable web news found in this cycle.")
