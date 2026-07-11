@@ -137,7 +137,7 @@ def analyze_with_pro(combined_raw_news):
     genai.configure(api_key=os.environ.get("GEMINI_API_KEY_WEB"))
     
     # Flash model handles web search grounding efficiently without breaking free-tier rate limits
-    model = genai.GenerativeModel(model_name='gemini-2.5-flash', tools='google_search_retrieval')
+    model = genai.GenerativeModel(model_name='gemini-1.5-flash', tools='google_search_retrieval')
     
     prompt = f"""
     You are an elite venture capital analyst running an automated deal flow desk.
