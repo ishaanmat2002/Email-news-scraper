@@ -1,6 +1,7 @@
 import requests
 from bs4 import BeautifulSoup
-import google.generativeai as genai
+from google import genai
+from google.genai import types
 import os
 import time
 from datetime import datetime, timedelta
@@ -134,10 +135,9 @@ def analyze_with_pro(combined_raw_news):
     if len(combined_raw_news.strip()) < 100: return None
         
     print("\n🧠 Piping payload to Gemini (Optimized Flash Engine)...")
-    genai.configure(api_key=os.environ.get("GEMINI_API_KEY_WEB"))
     
-    # Flash model handles web search grounding efficiently without breaking free-tier rate limits
-    model = genai.GenerativeModel(model_name='gemini-1.5-flash', tools='google_search_retrieval')
+    # 1. Initialize the new SDK Client
+    client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY_WEB"))
     
     prompt = f"""
     You are an elite venture capital analyst running an automated deal flow desk.
@@ -153,8 +153,17 @@ def analyze_with_pro(combined_raw_news):
     5. FORMAT: Output a clean, beautifully formatted Markdown Investment Brief. Group into 'Deals & Funding' and 'Macro & Markets'. Use bullet points for easy reading.
     """
     
+    # 2. Execute with the new v1 API format and Search Tool
+    response = client.models.generate_content(
+        model='gemini-2.5-flash',
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            tools=[types.Tool(google_search=types.GoogleSearch())]
+        )
+    )
+    
     time.sleep(10) # Pacing
-    return model.generate_content(prompt).text
+    return response.text
 
 def send_email_report(markdown_content):
     if not markdown_content: return
