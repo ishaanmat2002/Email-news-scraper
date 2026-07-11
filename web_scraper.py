@@ -1,4 +1,5 @@
 import requests
+import markdown
 from bs4 import BeautifulSoup
 from google import genai
 import os
@@ -178,17 +179,38 @@ def analyze_with_pro(combined_raw_news):
     
     return response.text
 
+
 def send_email_report(markdown_content):
     if not markdown_content: return
-    print("\nPreparing to dispatch email...")
-    html_content = markdown_content.replace('\n', '<br>').replace('##', '<h2>').replace('#', '<h1>').replace('**', '<b>')
+    print("\n🎨 Beautifying and dispatching report...")
+    
+    # Convert Markdown to HTML with a clean structure
+    html_body = markdown.markdown(markdown_content, extensions=['extra', 'nl2br'])
+    
+    # Wrap in a clean, professional CSS container
+    styled_html = f"""
+    <html>
+        <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: auto; padding: 20px;">
+            <div style="background: #f4f4f4; padding: 15px; border-radius: 8px; border-left: 5px solid #0056b3;">
+                <h1 style="color: #0056b3; margin-top: 0;">🌐 Daily VC Intelligence</h1>
+            </div>
+            <div style="margin-top: 20px;">
+                {html_body}
+            </div>
+            <footer style="margin-top: 40px; font-size: 0.8em; color: #888; text-align: center;">
+                Automated Deal Flow • Your Personal VC Desk
+            </footer>
+        </body>
+    </html>
+    """
     
     msg = MIMEMultipart('alternative')
     msg['From'] = EMAIL_ADDRESS
     msg['To'] = EMAIL_ADDRESS
-    msg['Subject'] = "🌐 Scaled Daily Web Deal Flow Intelligence"
-    msg.attach(MIMEText(markdown_content, 'plain', 'utf-8'))
-    msg.attach(MIMEText(html_content, 'html', 'utf-8'))
+    msg['Subject'] = "🚀 Daily Startup Funding Digest"
+    msg.attach(MIMEText(markdown_content, 'plain'))
+    msg.attach(MIMEText(styled_html, 'html'))
+    
     
     try:
         server = smtplib.SMTP("smtp.gmail.com", 587)
