@@ -1,31 +1,38 @@
-name: Tri-Weekly Web Deal Desk
+name: Daily Web Deal Desk
+
+# Apply permissions globally so the bot can push the memory files
 permissions:
-      contents: write  # <--- THIS IS THE MISSING KEY
+  contents: write
+
 on:
   schedule:
-    # Runs at 00:00 UTC every day
-    - cron: '0 0 * * *'
+    # Runs at 16:05 UTC (9:35 PM IST) to avoid server bottlenecks
+    - cron: '5 16 * * *'
   workflow_dispatch:
+
 jobs:
-  run-scraper:
-    runs-on: ubuntu-latest
-    
-    steps:
-      - uses: actions/checkout@v4
-      # ... rest of your steps
   run-web:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v4
-        with: {python-version: '3.10'}
-      - run: pip install requests beautifulsoup4 google-genai markdown
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with: 
+          python-version: '3.10'
+          cache: 'pip'
+          
+      - name: Install dependencies
+        run: pip install requests beautifulsoup4 google-genai markdown tenacity
+        
       - name: Run Web Scraper
         env:
           EMAIL_ADDRESS: ${{ secrets.EMAIL_ADDRESS }}
           EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
           GEMINI_API_KEY_WEB: ${{ secrets.GEMINI_API_KEY_WEB }}
         run: python web_scraper.py
+        
       - name: Commit Memory
         run: |
           git config --global user.name 'github-actions[bot]'
