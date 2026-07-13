@@ -153,8 +153,9 @@ def scrape_source(source_name, config):
     return scraped_text
 @retry(
     retry=retry_if_exception_type(ServerError),
-    wait=wait_exponential(multiplier=1, min=2, max=30),
-    stop=stop_after_attempt(5)
+    # min=4 seconds, max=60 seconds, with random variation (jitter)
+    wait=wait_exponential(multiplier=2, min=4, max=60),
+    stop=stop_after_attempt(7)
 )
 def analyze_with_pro(combined_raw_news):
     if len(combined_raw_news.strip()) < 100: return None
