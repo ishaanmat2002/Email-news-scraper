@@ -9,6 +9,8 @@ import re
 import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+from google.genai.errors import ServerError
 
 # --- CONFIGURATION ---
 DAYS_LIMIT = 3
@@ -39,6 +41,7 @@ SOURCES = {
         "name": "IndianWeb2"
     }
 }
+
 
 def get_last_scraped_headline(memory_file):
     if os.path.exists(memory_file):
@@ -148,7 +151,11 @@ def scrape_source(source_name, config):
         save_last_headline(config["memory_file"], first_headline_of_run)
         
     return scraped_text
-
+@retry(
+    retry=retry_if_exception_type(ServerError),
+    wait=wait_exponential(multiplier=1, min=2, max=30),
+    stop=stop_after_attempt(5)
+)
 def analyze_with_pro(combined_raw_news):
     if len(combined_raw_news.strip()) < 100: return None
         
