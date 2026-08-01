@@ -21,8 +21,10 @@ jobs:
           
       - name: Install Dependencies
         run: |
-          pip install google-genai beautifulsoup4 requests markdown playwright
+          pip install google-genai beautifulsoup4 requests markdown playwright tenacity
           playwright install chromium
+
+          
           
       - name: Run Email Scout Script
         env:
