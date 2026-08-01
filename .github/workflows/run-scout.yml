@@ -3,28 +3,30 @@ name: Run Email Scout
 on:
   schedule:
     # Runs everyday at 4:23 PM UTC (which is exactly 9:53 PM IST)
-    # This off-peak timing ensures GitHub triggers your run with minimal queue delay
+    # Staggered 15 minutes after your Web Scraper to eliminate API collision risks
     - cron: '23 16 * * *'
+  workflow_dispatch: # Keeps the manual "Run workflow" button active
+
 jobs:
   run-scout:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
-
+        
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-
+          
       - name: Install Dependencies
         run: |
-          pip install google-generativeai beautifulsoup4 requests
-
-      - name: Run Script
+          pip install google-genai beautifulsoup4 requests markdown playwright
+          playwright install chromium
+          
+      - name: Run Email Scout Script
         env:
           EMAIL_ADDRESS: ${{ secrets.EMAIL_ADDRESS }}
           EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          IMAP_SERVER: "imap.gmail.com"
-        run: python Email-ScraperCode
+        run: python email_scout.py
