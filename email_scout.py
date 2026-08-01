@@ -10,6 +10,8 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from datetime import datetime, timedelta
 from playwright.sync_api import sync_playwright
+from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+from google.genai.errors import ServerError
 
 EMAIL_ADDRESS = os.environ.get("EMAIL_ADDRESS")
 EMAIL_PASSWORD = os.environ.get("EMAIL_PASSWORD")
@@ -23,7 +25,6 @@ def safe_decode_header(header_value):
     final_str = ""
     for text, encoding in decoded_parts:
         if isinstance(text, bytes):
-            # Normalize broken or unknown encodings gracefully
             if encoding and '8bit' in encoding.lower():
                 encoding = 'utf-8'
             try:
@@ -40,7 +41,6 @@ def bypass_ads_and_click_read_more(url):
     Uses Playwright to browse external links, bypass ad overlays/skip timers,
     and click 'Read More' buttons if required.
     """
-    # Strict filter: ignore non-http protocols like mailto: or tel:
     if not url or not url.startswith("http"):
         print(f"   ⏩ Skipping non-HTTP link: {url}")
         return ""
@@ -56,7 +56,6 @@ def bypass_ads_and_click_read_more(url):
             
             page.goto(url, timeout=25000, wait_until="domcontentloaded")
             
-            # 1. Handle pop-up ad overlays / skip buttons if they appear
             try:
                 skip_selectors = ["button:has-text('Skip')", "div.skip-ad", ".ad-close", "#dismiss-button", "span.close"]
                 for selector in skip_selectors:
@@ -67,7 +66,6 @@ def bypass_ads_and_click_read_more(url):
             except Exception:
                 pass 
                 
-            # 2. Handle 'Read More' or 'Expand' buttons (e.g. Moneycontrol links)
             try:
                 read_more_selectors = ["text=Read More", "text=READ MORE", ".read-more-btn", "a:has-text('Full Story')"]
                 for selector in read_more_selectors:
@@ -129,14 +127,12 @@ def parse_email_content(msg):
     
     # --- DYNAMIC RULE ROUTING ---
     
-    # 1. Marketing Monk Rule: Focus strictly on "LEAD STORY" or "Breaking News"
     if "marketing monk" in sender:
         if "lead story" in full_body_text.lower() or "breaking news" in full_body_text.lower():
             print(f"🎯 Matched Marketing Monk filter: {subject}")
             return f"\n\n--- MARKETING MONK ({subject}) ---\n{full_body_text[:4000]}\n"
         return None
 
-    # 2. Nalin Mehta / Moneycontrol Mailer Rule: Essay style linking to Moneycontrol -> Read More
     elif "nalin mehta" in sender or "mailer.moneycontrol.com" in sender:
         print(f"🎯 Matched Nalin Mehta / Moneycontrol digest: {subject}")
         extracted_external_text = ""
@@ -149,7 +145,6 @@ def parse_email_content(msg):
                     
         return f"\n\n--- NALIN MEHTA / MONEYCONTROL ({subject}) ---\nEssay Body:\n{full_body_text[:2000]}\n{extracted_external_text}\n"
 
-    # 3. Entrackr Rule: Follow hyperlinks directly to read full articles safely
     elif "entrackr.com" in sender or "entrackr" in sender:
         print(f"🎯 Matched Entrackr newsletter: {subject}")
         extracted_external_text = ""
@@ -162,12 +157,10 @@ def parse_email_content(msg):
                     
         return f"\n\n--- ENTRACKR ({subject}) ---\n{full_body_text[:1500]}\n{extracted_external_text}\n"
 
-    # 4. ET AI Rule: Fall back to parsing the newsletter text body if links can't be resolved
     elif "et ai" in sender or "economic times" in sender:
         print(f"🎯 Matched ET AI digest (Fallback Mode): {subject}")
         return f"\n\n--- ET AI DIGEST ({subject}) ---\n{full_body_text[:4000]}\n"
 
-    # 5. a16z & General Deep Dives / Generic Inboxes
     elif "a16z" in sender or "the arc" in sender or len(full_body_text) > 300:
         print(f"🎯 Captured general long-form / deep dive: {subject}")
         return f"\n\n--- DEEP CONTENT SOURCE ({subject}) ---\n{full_body_text[:4000]}\n"
@@ -206,12 +199,17 @@ def fetch_and_parse_inbox():
     mail.logout()
     return consolidated_payload
 
+@retry(
+    retry=retry_if_exception_type(ServerError),
+    wait=wait_exponential(multiplier=2, min=4, max=60),
+    stop=stop_after_attempt(3)
+)
 def analyze_and_dispatch(raw_content):
     if not raw_content or len(raw_content.strip()) < 50:
         print("No actionable newsletter insights to process.")
         return
         
-    print("🧠 Piping intelligent payload to Gemini 3.5 Flash...")
+    print("🧠 Piping intelligent payload to Gemini 3.5 Flash (with auto-retry protection)...")
     client = genai.Client(api_key=GEMINI_API_KEY)
     
     prompt = f"""
