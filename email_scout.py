@@ -18,7 +18,6 @@ EMAIL_PASSWORD = os.environ.get("EMAIL_PASSWORD")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 
 def safe_decode_header(header_value):
-    """Safely decodes email headers and catches malformed/unknown encodings."""
     if not header_value:
         return ""
     decoded_parts = decode_header(header_value)
@@ -36,17 +35,23 @@ def safe_decode_header(header_value):
             final_str += str(text)
     return final_str
 
-def bypass_ads_and_click_read_more(url):
+def browse_and_extract_article(url):
     """
-    Uses Playwright to browse external links, bypass ad overlays/skip timers,
-    and click 'Read More' buttons if required.
+    Surgical link processor: Ensures it only follows valid article paths 
+    and handles ad-overlay dismissal plus 'Read More' expansion.
     """
-    if not url or not url.startswith("http"):
-        print(f"   ⏩ Skipping non-HTTP link: {url}")
+    # Strict filter: Ignore non-http, homepages, social links, trackers, and unsubscribes
+    ignored_domains = ["facebook.com", "twitter.com", "linkedin.com", "instagram.com", "youtube.com", "t.co", "unsub", "mailto:", "tel:"]
+    if not url or not url.startswith("http") or any(d in url.lower() for d in ignored_domains):
+        return ""
+    
+    # Ignore root domain homepages
+    clean_url = url.rstrip('/')
+    if clean_url in ["https://entrackr.com", "https://www.moneycontrol.com", "https://moneycontrol.com", "https://www.entrackr.com"]:
         return ""
 
-    print(f"   🌐 Browser navigating externally to: {url}")
-    expanded_text = ""
+    print(f"   🌐 Surgical browser navigation to article: {url}")
+    article_text = ""
     
     try:
         with sync_playwright() as p:
@@ -56,38 +61,35 @@ def bypass_ads_and_click_read_more(url):
             
             page.goto(url, timeout=25000, wait_until="domcontentloaded")
             
+            # 1. Dismiss pop-up ad overlays / skip timers
             try:
                 skip_selectors = ["button:has-text('Skip')", "div.skip-ad", ".ad-close", "#dismiss-button", "span.close"]
                 for selector in skip_selectors:
-                    if page.locator(selector).is_visible(timeout=2000):
-                        page.locator(selector).click()
-                        print("   advertisement overlay dismissed.")
+                    if page.locator(selector).is_visible(timeout=1500):
+                        page.locator(selector).first.click()
                         break
             except Exception:
                 pass 
                 
+            # 2. Click 'Read More' or collapse buttons (Moneycontrol / Digest rule)
             try:
                 read_more_selectors = ["text=Read More", "text=READ MORE", ".read-more-btn", "a:has-text('Full Story')"]
                 for selector in read_more_selectors:
-                    if page.locator(selector).is_visible(timeout=2000):
+                    if page.locator(selector).is_visible(timeout=1500):
                         page.locator(selector).first.click()
-                        page.wait_for_timeout(1500) 
-                        print("   'Read More' button clicked and expanded.")
+                        page.wait_for_timeout(1000) 
                         break
             except Exception:
                 pass 
                 
-            expanded_text = page.locator("body").inner_text()
+            article_text = page.locator("body").inner_text()
             browser.close()
     except Exception as e:
         print(f"   Browser navigation error for {url}: {e}")
         
-    return expanded_text
+    return article_text
 
 def parse_email_content(msg):
-    """
-    Dynamic routing engine evaluating sender patterns and applying specific layout rules.
-    """
     subject = safe_decode_header(msg["Subject"])
     sender = msg.get("From", "").lower()
     
@@ -119,13 +121,12 @@ def parse_email_content(msg):
             raw_text = decoded_payload
 
     soup = BeautifulSoup(html_content if html_content else raw_text, 'html.parser')
-    
     for tag in soup(["script", "style", "nav", "footer", "aside"]):
         tag.decompose()
         
     full_body_text = soup.get_text(separator=' ', strip=True)
     
-    # --- DYNAMIC RULE ROUTING ---
+    # --- PRECISION ROUTING RULES ---
     
     if "marketing monk" in sender:
         if "lead story" in full_body_text.lower() or "breaking news" in full_body_text.lower():
@@ -138,10 +139,11 @@ def parse_email_content(msg):
         extracted_external_text = ""
         for a in soup.find_all('a', href=True):
             href = a['href']
-            if "moneycontrol.com" in href and href.startswith("http"):
-                external_content = bypass_ads_and_click_read_more(href)
-                if len(external_content) > 200:
-                    extracted_external_text += f"\n[EXPANDED ARTICLE FROM LINK]\n{external_content[:3000]}\n"
+            if "moneycontrol.com" in href:
+                content = browse_and_extract_article(href)
+                if len(content) > 300:
+                    extracted_external_text += f"\n[MONEYCONTROL ARTICLE CONTENT]\n{content[:3000]}\n"
+                    break # Grab the primary linked story cleanly
                     
         return f"\n\n--- NALIN MEHTA / MONEYCONTROL ({subject}) ---\nEssay Body:\n{full_body_text[:2000]}\n{extracted_external_text}\n"
 
@@ -150,10 +152,11 @@ def parse_email_content(msg):
         extracted_external_text = ""
         for a in soup.find_all('a', href=True):
             href = a['href']
-            if "entrackr.com" in href and "unsub" not in href and href.startswith("http"):
-                external_content = bypass_ads_and_click_read_more(href)
-                if len(external_content) > 200:
-                    extracted_external_text += f"\n[ENTRACKR ARTICLE LINK CONTENT]\n{external_content[:3000]}\n"
+            if "entrackr.com" in href and len(href) > 25: # Ensures it's an article path, not root
+                content = browse_and_extract_article(href)
+                if len(content) > 300:
+                    extracted_external_text += f"\n[ENTRACKR ARTICLE CONTENT]\n{content[:3000]}\n"
+                    break
                     
         return f"\n\n--- ENTRACKR ({subject}) ---\n{full_body_text[:1500]}\n{extracted_external_text}\n"
 
@@ -162,7 +165,7 @@ def parse_email_content(msg):
         return f"\n\n--- ET AI DIGEST ({subject}) ---\n{full_body_text[:4000]}\n"
 
     elif "a16z" in sender or "the arc" in sender or len(full_body_text) > 300:
-        print(f"🎯 Captured general long-form / deep dive: {subject}")
+        print(f"🎯 Captured deep content source: {subject}")
         return f"\n\n--- DEEP CONTENT SOURCE ({subject}) ---\n{full_body_text[:4000]}\n"
         
     return None
@@ -209,7 +212,7 @@ def analyze_and_dispatch(raw_content):
         print("No actionable newsletter insights to process.")
         return
         
-    print("🧠 Piping intelligent payload to Gemini 3.5 Flash (with auto-retry protection)...")
+    print("🧠 Piping intelligent payload to Gemini 3.5 Flash...")
     client = genai.Client(api_key=GEMINI_API_KEY)
     
     prompt = f"""
@@ -221,7 +224,7 @@ def analyze_and_dispatch(raw_content):
     Execution Protocol:
     1. FILTER: Isolate high-value intelligence regarding startup fundings, VC investments, market shifts, and deep-tech trends. Ignore advertisements and promotions.
     2. SYNTHESIZE: Extract core metrics, deal sizes, strategic highlights, and thesis points.
-    3. FORMAT: Output a clean, structured MECE Markdown briefing optimized for an investment partner.
+    3. FORMAT: Output a clean, beautifully structured MECE Markdown briefing optimized for an investment partner. Use explicit headings, bold highlights, and bulleted lists. Avoid raw block text.
     """
     
     response = client.models.generate_content(
@@ -229,20 +232,48 @@ def analyze_and_dispatch(raw_content):
         contents=prompt
     )
     
-    report_text = response.text
+    markdown_report = response.text
+    
+    # Institutional-Grade CSS Styling Wrapper for Perfect Email Rendering
+    html_body = markdown.markdown(markdown_report, extensions=['extra', 'nl2br'])
+    styled_html = f"""
+    <html>
+    <head>
+    <style>
+      body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; line-height: 1.6; color: #333333; padding: 20px; max-width: 850px; margin: auto; background: #f4f6f8; }}
+      .wrapper {{ background: #ffffff; padding: 40px; border-radius: 10px; box-shadow: 0 4px 12px rgba(0,0,0,0.05); border-top: 4px solid #1a73e8; }}
+      h1 {{ color: #1a1a1a; font-size: 24px; border-bottom: 2px solid #eaeaea; padding-bottom: 12px; margin-top: 0; }}
+      h2 {{ color: #202124; font-size: 18px; margin-top: 30px; border-bottom: 1px solid #eaeaea; padding-bottom: 6px; }}
+      h3 {{ color: #5f6368; font-size: 15px; }}
+      ul {{ padding-left: 20px; }}
+      li {{ margin-bottom: 8px; }}
+      strong {{ color: #202124; }}
+      .footer {{ margin-top: 30px; font-size: 12px; color: #80868b; text-align: center; border-top: 1px solid #eaeaea; padding-top: 15px; }}
+    </style>
+    </head>
+    <body>
+      <div class="wrapper">
+        <h1>🚀 Executive VC & Market Intelligence Brief</h1>
+        {html_body}
+        <div class="footer">Automated Virtual VC Pipeline • Powered by Gemini 3.5 Flash & GitHub Actions</div>
+      </div>
+    </body>
+    </html>
+    """
     
     msg = MIMEMultipart('alternative')
     msg['From'] = EMAIL_ADDRESS
     msg['To'] = EMAIL_ADDRESS
     msg['Subject'] = "🚀 Curated Deep-Dive VC & Market Intelligence"
-    msg.attach(MIMEText(report_text, 'plain'))
+    msg.attach(MIMEText(markdown_report, 'plain'))
+    msg.attach(MIMEText(styled_html, 'html'))
     
     server = smtplib.SMTP("smtp.gmail.com", 587)
     server.starttls()
     server.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
     server.sendmail(EMAIL_ADDRESS, EMAIL_ADDRESS, msg.as_string())
     server.close()
-    print("Success! Consolidated intelligence brief dispatched.")
+    print("Success! Cleanly formatted HTML brief dispatched.")
 
 if __name__ == "__main__":
     if not EMAIL_ADDRESS or not EMAIL_PASSWORD or not GEMINI_API_KEY:
