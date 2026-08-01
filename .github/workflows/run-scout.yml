@@ -5,8 +5,6 @@ on:
     # Runs everyday at 4:23 PM UTC (which is exactly 9:53 PM IST)
     # This off-peak timing ensures GitHub triggers your run with minimal queue delay
     - cron: '23 16 * * *'
-  workflow_dispatch: # Keeps the manual "Run workflow" button active just in case
-
 jobs:
   run-scout:
     runs-on: ubuntu-latest
