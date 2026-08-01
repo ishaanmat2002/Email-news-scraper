@@ -40,12 +40,10 @@ def browse_and_extract_article(url):
     Surgical link processor: Ensures it only follows valid article paths 
     and handles ad-overlay dismissal plus 'Read More' expansion.
     """
-    # Strict filter: Ignore non-http, homepages, social links, trackers, and unsubscribes
     ignored_domains = ["facebook.com", "twitter.com", "linkedin.com", "instagram.com", "youtube.com", "t.co", "unsub", "mailto:", "tel:"]
     if not url or not url.startswith("http") or any(d in url.lower() for d in ignored_domains):
         return ""
     
-    # Ignore root domain homepages
     clean_url = url.rstrip('/')
     if clean_url in ["https://entrackr.com", "https://www.moneycontrol.com", "https://moneycontrol.com", "https://www.entrackr.com"]:
         return ""
@@ -61,7 +59,7 @@ def browse_and_extract_article(url):
             
             page.goto(url, timeout=25000, wait_until="domcontentloaded")
             
-            # 1. Dismiss pop-up ad overlays / skip timers
+            # Dismiss pop-up ad overlays
             try:
                 skip_selectors = ["button:has-text('Skip')", "div.skip-ad", ".ad-close", "#dismiss-button", "span.close"]
                 for selector in skip_selectors:
@@ -71,7 +69,7 @@ def browse_and_extract_article(url):
             except Exception:
                 pass 
                 
-            # 2. Click 'Read More' or collapse buttons (Moneycontrol / Digest rule)
+            # Click 'Read More' buttons if collapsed
             try:
                 read_more_selectors = ["text=Read More", "text=READ MORE", ".read-more-btn", "a:has-text('Full Story')"]
                 for selector in read_more_selectors:
@@ -143,7 +141,7 @@ def parse_email_content(msg):
                 content = browse_and_extract_article(href)
                 if len(content) > 300:
                     extracted_external_text += f"\n[MONEYCONTROL ARTICLE CONTENT]\n{content[:3000]}\n"
-                    break # Grab the primary linked story cleanly
+                    break
                     
         return f"\n\n--- NALIN MEHTA / MONEYCONTROL ({subject}) ---\nEssay Body:\n{full_body_text[:2000]}\n{extracted_external_text}\n"
 
@@ -152,7 +150,7 @@ def parse_email_content(msg):
         extracted_external_text = ""
         for a in soup.find_all('a', href=True):
             href = a['href']
-            if "entrackr.com" in href and len(href) > 25: # Ensures it's an article path, not root
+            if "entrackr.com" in href and len(href) > 25:
                 content = browse_and_extract_article(href)
                 if len(content) > 300:
                     extracted_external_text += f"\n[ENTRACKR ARTICLE CONTENT]\n{content[:3000]}\n"
@@ -224,7 +222,7 @@ def analyze_and_dispatch(raw_content):
     Execution Protocol:
     1. FILTER: Isolate high-value intelligence regarding startup fundings, VC investments, market shifts, and deep-tech trends. Ignore advertisements and promotions.
     2. SYNTHESIZE: Extract core metrics, deal sizes, strategic highlights, and thesis points.
-    3. FORMAT: Output a clean, beautifully structured MECE Markdown briefing optimized for an investment partner. Use explicit headings, bold highlights, and bulleted lists. Avoid raw block text.
+    3. FORMAT: Output a clean, structured MECE Markdown briefing using clear headings and bullet points. Whenever comparing data points or metrics across companies, include a clean Markdown table.
     """
     
     response = client.models.generate_content(
@@ -234,28 +232,46 @@ def analyze_and_dispatch(raw_content):
     
     markdown_report = response.text
     
-    # Institutional-Grade CSS Styling Wrapper for Perfect Email Rendering
-    html_body = markdown.markdown(markdown_report, extensions=['extra', 'nl2br'])
+    # Convert Markdown to HTML and wrap tables in mobile-responsive container divs
+    html_body = markdown.markdown(markdown_report, extensions=['extra', 'nl2br', 'tables'])
+    
+    # Wrap standard <table> tags in a scrollable div for mobile phone responsiveness
+    html_body = html_body.replace("<table>", "<div class=\"table-container\"><table>").replace("</table>", "</table></div>")
+    
     styled_html = f"""
     <html>
     <head>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <style>
-      body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; line-height: 1.6; color: #333333; padding: 20px; max-width: 850px; margin: auto; background: #f4f6f8; }}
-      .wrapper {{ background: #ffffff; padding: 40px; border-radius: 10px; box-shadow: 0 4px 12px rgba(0,0,0,0.05); border-top: 4px solid #1a73e8; }}
-      h1 {{ color: #1a1a1a; font-size: 24px; border-bottom: 2px solid #eaeaea; padding-bottom: 12px; margin-top: 0; }}
-      h2 {{ color: #202124; font-size: 18px; margin-top: 30px; border-bottom: 1px solid #eaeaea; padding-bottom: 6px; }}
-      h3 {{ color: #5f6368; font-size: 15px; }}
-      ul {{ padding-left: 20px; }}
-      li {{ margin-bottom: 8px; }}
+      body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; line-height: 1.6; color: #333333; padding: 10px; max-width: 850px; margin: auto; background: #f4f6f8; }}
+      .wrapper {{ background: #ffffff; padding: 25px; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.05); border-top: 4px solid #1a73e8; }}
+      h1 {{ color: #1a1a1a; font-size: 22px; border-bottom: 2px solid #eaeaea; padding-bottom: 10px; margin-top: 0; }}
+      h2 {{ color: #202124; font-size: 16px; margin-top: 25px; border-bottom: 1px solid #eaeaea; padding-bottom: 6px; }}
+      ul {{ padding-left: 18px; }}
+      li {{ margin-bottom: 8px; font-size: 14px; }}
       strong {{ color: #202124; }}
-      .footer {{ margin-top: 30px; font-size: 12px; color: #80868b; text-align: center; border-top: 1px solid #eaeaea; padding-top: 15px; }}
+      
+      /* MOBILE-RESPONSIVE SWIPEABLE TABLES */
+      .table-container {{ width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; margin: 15px 0; border: 1px solid #e0e0e0; border-radius: 6px; }}
+      table {{ width: 100%; border-collapse: collapse; font-size: 13px; text-align: left; background: #fff; }}
+      th, td {{ padding: 10px 12px; border-bottom: 1px solid #eaeaea; }}
+      th {{ background: #f1f3f4; color: #202124; font-weight: 600; white-space: nowrap; }}
+      tr:last-child td {{ border-bottom: none; }}
+      
+      @media screen and (max-width: 600px) {{
+        .wrapper {{ padding: 12px; }}
+        body {{ padding: 0; background: #ffffff; }}
+        table, th, td {{ font-size: 12px; padding: 8px; }}
+      }}
+      
+      .footer {{ margin-top: 25px; font-size: 11px; color: #80868b; text-align: center; border-top: 1px solid #eaeaea; padding-top: 12px; }}
     </style>
     </head>
     <body>
       <div class="wrapper">
-        <h1>🚀 Executive VC & Market Intelligence Brief</h1>
+        <h1>🚀 Executive VC Intelligence</h1>
         {html_body}
-        <div class="footer">Automated Virtual VC Pipeline • Powered by Gemini 3.5 Flash & GitHub Actions</div>
+        <div class="footer">Automated Virtual VC Pipeline • Powered by Gemini 3.5 Flash</div>
       </div>
     </body>
     </html>
@@ -273,7 +289,7 @@ def analyze_and_dispatch(raw_content):
     server.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
     server.sendmail(EMAIL_ADDRESS, EMAIL_ADDRESS, msg.as_string())
     server.close()
-    print("Success! Cleanly formatted HTML brief dispatched.")
+    print("Success! Mobile-responsive HTML brief dispatched.")
 
 if __name__ == "__main__":
     if not EMAIL_ADDRESS or not EMAIL_PASSWORD or not GEMINI_API_KEY:
