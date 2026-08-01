@@ -1,493 +1,230 @@
 import imaplib
 import email
 from email.header import decode_header
+from bs4 import BeautifulSoup
+from google import genai
+import os
+import markdown
+import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-import smtplib
-import os
-import re
-import datetime
-import time
-import json
-import warnings
-import requests
-from bs4 import BeautifulSoup
-import google.generativeai as genai
+from datetime import datetime, timedelta
+from playwright.sync_api import sync_playwright
 
-# Suppress SDK deprecation warnings to keep your GitHub Actions logs perfectly clean
-warnings.filterwarnings("ignore", category=DeprecationWarning)
-warnings.filterwarnings("ignore", category=UserWarning)
+EMAIL_ADDRESS = os.environ.get("EMAIL_ADDRESS")
+EMAIL_PASSWORD = os.environ.get("EMAIL_PASSWORD")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 
-# --- CONFIGURATION (Loaded from secure GitHub Secrets) ---
-IMAP_SERVER = os.getenv("IMAP_SERVER", "imap.gmail.com")
-EMAIL_ADDRESS = os.getenv("EMAIL_ADDRESS")
-EMAIL_PASSWORD = os.getenv("EMAIL_PASSWORD")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+def bypass_ads_and_click_read_more(url):
+    """
+    Uses Playwright to browse external links, bypass ad overlays/skip timers,
+    and click 'Read More' buttons if the target site requires it (e.g. Moneycontrol).
+    """
+    print(f"   🌐 Browser navigating externally to: {url}")
+    expanded_text = ""
+    
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context(user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            page = context.new_page()
+            
+            page.goto(url, timeout=30000, wait_until="domcontentloaded")
+            
+            # 1. Handle pop-up ad overlays / skip buttons if they appear
+            try:
+                skip_selectors = ["button:has-text('Skip')", "div.skip-ad", ".ad-close", "#dismiss-button", "span.close"]
+                for selector in skip_selectors:
+                    if page.locator(selector).is_visible(timeout=3000):
+                        page.locator(selector).click()
+                        print("   advertisement overlay dismissed.")
+                        break
+            except Exception:
+                pass 
+                
+            # 2. Handle 'Read More' or 'Expand' buttons (e.g. Moneycontrol links)
+            try:
+                read_more_selectors = ["text=Read More", "text=READ MORE", ".read-more-btn", "a:has-text('Full Story')"]
+                for selector in read_more_selectors:
+                    if page.locator(selector).is_visible(timeout=2000):
+                        page.locator(selector).first.click()
+                        page.wait_for_timeout(1500) 
+                        print("   'Read More' button clicked and expanded.")
+                        break
+            except Exception:
+                pass 
+                
+            expanded_text = page.locator("body").inner_text()
+            browser.close()
+    except Exception as e:
+        print(f"   Browser navigation error for {url}: {e}")
+        
+    return expanded_text
 
-if GEMINI_API_KEY:
-    genai.configure(api_key=GEMINI_API_KEY)
-else:
-    raise ValueError("GEMINI_API_KEY secret is missing!")
-
-# Blacklist to prevent scraping trackers, unsubscribe links, and social shares
-JUNK_KEYWORDS = [
-    "unsubscribe", "preferences", "optout", "opt-out", "forward", "manage-sub",
-    "twitter.com", "linkedin.com", "facebook.com", "youtube.com", "instagram.com",
-    "github.com", "google.com", "apple.com", "microsoft.com", "privacy", "terms",
-    "view-in-browser", "browser-view", "mailto:", "tel:", "slack.com", "zoom.us", 
-    "doubleclick.net", "gravatar.com", "wp.com", "schema.org", "substack.com/sign-in",
-    "profile", "login", "register", "signup", "settings", "feedback", "support"
-]
-
-def connect_to_inbox():
-    print("Connecting to inbox...")
-    mail = imaplib.IMAP4_SSL(IMAP_SERVER)
-    mail.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
-    mail.select("inbox")
-    return mail
-
-def get_email_content(msg):
-    text_body = ""
-    html_body = ""
+def parse_email_content(msg):
+    """
+    Dynamic routing engine evaluating sender patterns and applying specific layout rules.
+    """
+    subject, encoding = decode_header(msg["Subject"])[0]
+    if isinstance(subject, bytes):
+        subject = subject.decode(encoding if encoding else "utf-8", errors="ignore")
+        
+    sender = msg.get("From", "").lower()
+    
+    html_content = ""
+    raw_text = ""
+    
     if msg.is_multipart():
         for part in msg.walk():
-            content_type = part.get_content_type()
-            content_disposition = str(part.get("Content-Disposition"))
-            if "attachment" not in content_disposition:
-                if content_type == "text/plain":
-                    try:
-                        text_body = part.get_payload(decode=True).decode(errors="ignore")
-                    except Exception:
-                        pass
-                elif content_type == "text/html":
-                    try:
-                        html_body = part.get_payload(decode=True).decode(errors="ignore")
-                    except Exception:
-                        pass
+            ctype = part.get_content_type()
+            payload = part.get_payload(decode=True)
+            if payload:
+                decoded_payload = payload.decode('utf-8', errors='ignore')
+                if ctype == "text/html":
+                    html_content += decoded_payload
+                elif ctype == "text/plain":
+                    raw_text += decoded_payload
     else:
-        content_type = msg.get_content_type()
-        if content_type == "text/html":
-            html_body = msg.get_payload(decode=True).decode(errors="ignore")
-        else:
-            text_body = msg.get_payload(decode=True).decode(errors="ignore")
-            
-    return text_body, html_body
+        payload = msg.get_payload(decode=True)
+        if payload:
+            decoded_payload = payload.decode('utf-8', errors='ignore')
+            html_content = decoded_payload
+            raw_text = decoded_payload
 
-def clean_header(header_val):
-    if not header_val:
-        return "Unknown"
+    soup = BeautifulSoup(html_content if html_content else raw_text, 'html.parser')
     
-    decoded, encoding = decode_header(header_val)[0]
-    if isinstance(decoded, bytes):
-        try:
-            # Try to decode with the provided encoding
-            return decoded.decode(encoding or "utf-8", errors="ignore")
-        except LookupError:
-            # FIXED: If the email has a garbage encoding like "unknown-8bit", force standard UTF-8
-            return decoded.decode("utf-8", errors="ignore")
-            
-    return decoded
-
-
-def call_gemini_with_rate_limit(prompt, use_json=False):
-    """Calls Gemini and pauses for 15 seconds to respect the 5 RPM ceiling."""
-    try:
-        model = genai.GenerativeModel("gemini-2.5-flash")
-        config = {"response_mime_type": "application/json"} if use_json else {}
-        response = model.generate_content(prompt, generation_config=config)
-        print("API Call complete. Sleeping 15 seconds to respect rate limits...")
-        time.sleep(15)
-        return response.text.strip()
-    except Exception as e:
-        print(f"Error calling Gemini: {e}")
-        time.sleep(15)
-        return f"Error: {str(e)}"
-
-def batch_screen_emails(emails_list):
-    """Sends all email metadata to Gemini in ONE single batch call, saving daily RPD."""
-    if not emails_list:
-        return []
-
-    formatted_emails = ""
-    for idx, em in enumerate(emails_list):
-        formatted_emails += (
-            f"ID: {idx}\n"
-            f"SENDER: {em['sender']}\n"
-            f"SUBJECT: {em['subject']}\n"
-            f"SNIPPET: {em['snippet'][:200].strip()}\n\n"
-        )
-
-    #   # FIXED: Added an explicit instruction forcing Gemini to ignore duplicate/historical context
-    prompt = (
-        "You are an email screening assistant. Review the list of emails below. "
-        "Your goal is to identify any high-value newsletter updates, news summaries, tech briefs, "
-        "market reports, startup profiles, or industry insights.\n\n"
-        "CRITICAL FORWARD COMPATIBILITY DIRECTION: Evaluate each email purely based on its subject and snippet content. "
-        "Do NOT skip an email simply because you may have reviewed an identical subject line or sender in a previous run today. "
-        "Treat this execution as a completely fresh, isolated run.\n\n"
-        "CRITICAL CATEGORY FILTERING: Be highly permissive. If an email contains general business trends, macroeconomics, "
-        "marketing case studies, tech stack operations, startup funding, or global industry updates, "
-        "you MUST mark it as 'PROCESS'.\n\n"
-        "Strictly mark as 'IGNORE' ONLY true noise: promotional product ads, transactional billing receipts, "
-        "personal 1-on-1 conversations, or automated security/password alerts.\n\n"
-        f"{formatted_emails}"
-        "--- INSTRUCTIONS ---\n"
-        "Respond strictly in JSON format. Do not write markdown formatting wrappers or conversational text. "
-        "Provide exactly this JSON structure listing ONLY the IDs of emails that must be processed. If none, return an empty array:\n"
-        "{\n"
-        '  "process_ids": [1, 4]\n'
-        "}"
-    )
-
-
-    print(f"Batch screening {len(emails_list)} email(s) in a single API request...")
-    response_text = call_gemini_with_rate_limit(prompt, use_json=True)
-    
-    if "```json" in response_text:
-        response_text = response_text.split("```json")[1].split("```")[0].strip()
-    elif "```" in response_text:
-        response_text = response_text.split("```")[1].split("```")[0].strip()
-
-    try:
-        data = json.loads(response_text)
-        return [int(i) for i in data.get("process_ids", [])]
-    except Exception as e:
-        print(f"Failed to parse batch JSON: {e}. Defaulting to processing nothing to protect rates.")
-        return []
-
-def extract_valid_links(text_body, html_body):
-    urls = []
-    if html_body:
-        soup = BeautifulSoup(html_body, "html.parser")
-        for tag in soup.find_all("a", href=True):
-            urls.append(tag["href"])
-    else:
-        url_pattern = re.compile(r'https?://[^\s<>"]+|www\.[^\s<>"]+')
-        urls = url_pattern.findall(text_body)
-    
-    valid_links = []
-    for url in urls:
-        url_lower = url.lower()
-        if not url_lower.startswith(("http://", "https://")):
-            continue
-        if any(keyword in url_lower for keyword in JUNK_KEYWORDS):
-            continue
-        if url not in valid_links:
-            valid_links.append(url)
-            
-    return valid_links
-
-def scrape_url_content(url):
-    print(f"Scraping content from: {url}")
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8"
-    }
-    try:
-        response = requests.get(url, headers=headers, timeout=10)
-        if response.status_code != 200:
-            return f"[Could not read page: Returned HTTP {response.status_code}]"
-            
-        soup = BeautifulSoup(response.text, "html.parser")
-        for element in soup(["script", "style", "header", "footer", "nav", "aside", "form"]):
-            element.decompose()
-            
-        paragraphs = [p.get_text().strip() for p in soup.find_all("p") if len(p.get_text().strip()) > 30]
-        content_text = "\n\n".join(paragraphs[:8])
-        return content_text if content_text else "[No readable article content found on page]"
-    except Exception as e:
-        return f"[Failed to scrape due to connection error: {str(e)}]"
-
-def analyze_with_gemini(sender, subject, email_body, scraped_data):
-    scraped_context = ""
-    for idx, (url, content) in enumerate(scraped_data.items(), 1):
-        scraped_context += f"--- SOURCE #{idx} ({url}) ---\n{content[:2500]}\n\n"
-
-    prompt = (
-        f"SENDER: {sender}\n"
-        f"SUBJECT: {subject}\n"
-        f"EMAIL_BODY:\n{email_body[:3000]}\n\n"
-        f"{scraped_context}"
-        "--- INSTRUCTIONS ---\n"
-        "Analyze the context. You must output a single JSON object matching this schema exactly. BE HIGHLY CONCISE.\n"
-        "{\n"
-        '  "category": "Venture Capital & Startups" | "Financial Markets & Economics" | "Marketing, Growth & D2C" | "Tech Infrastructure & Operations",\n'
-        '  "summary": "Max 2 ultra-concise, dense sentences summarizing the core news. DO NOT mention scraping errors, HTTP codes, or failed link access. If scraping failed, naturally summarize the email body alone.",\n'
-        '  "metrics": ["Key metric 1", "Key metric 2"],\n'
-        '  "insights": [\n'
-        '    {"entity": "Company/Person Name", "value_add": "One short sentence analytics."}\n'
-        '  ],\n'
-        '  "sources": ["URL 1", "URL 2"]\n'
-        "}\n"
-        "CRITICAL: Keep the summary extremely short. If metrics or insights do not exist, "
-        "leave the arrays completely empty [] (DO NOT write text like 'No metrics found'). No conversational preamble."
-    )
-
-    return call_gemini_with_rate_limit(prompt, use_json=True)
-
-def build_html_template(categories_data):
-    date_str = datetime.date.today().strftime("%B %d, %Y")
-    colors = {
-        "Venture Capital & Startups": {"primary": "#4f46e5", "light": "#f5f3ff"},
-        "Financial Markets & Economics": {"primary": "#059669", "light": "#ecfdf5"},
-        "Marketing, Growth & D2C": {"primary": "#7c3aed", "light": "#faf5ff"},
-        "Tech Infrastructure & Operations": {"primary": "#0d9488", "light": "#f0fdfa"},
-        "Other News": {"primary": "#475569", "light": "#f8fafc"}
-    }
-
-    html_content = f"""
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <meta charset="utf-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    </head>
-    <body style="font-family: 'Inter', Arial, sans-serif; margin: 0; padding: 0; background-color: #f8fafc; color: #1e293b;">
-        <div style="max-width: 950px; margin: 20px auto; padding: 15px; background-color: #ffffff; border-radius: 8px; box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.05);">
-            
-            <div style="background-color: #0f172a; border-radius: 6px; padding: 24px; text-align: center; margin-bottom: 25px;">
-                <h1 style="color: #ffffff; margin: 0; font-size: 24px; letter-spacing: -0.5px;">Scouting & Research Digest</h1>
-                <p style="color: #94a3b8; margin: 6px 0 0 0; font-size: 14px;">Market & Venture Intelligence • {date_str}</p>
-            </div>
-    """
-
-    for cat_name, items in categories_data.items():
-        if not items:
-            continue
-            
-        theme = colors.get(cat_name, colors["Other News"])
+    for tag in soup(["script", "style", "nav", "footer", "aside"]):
+        tag.decompose()
         
-        html_content += f"""
-        <div style="margin-bottom: 40px; border: 1px solid #e2e8f0; border-radius: 6px; overflow: hidden;">
-            <div style="background-color: {theme['primary']}; padding: 12px 18px; color: #ffffff;">
-                <h2 style="margin: 0; font-size: 16px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px;">{cat_name}</h2>
-            </div>
-            <table style="width: 100%; border-collapse: collapse; text-align: left; table-layout: fixed;">
-                <thead>
-                    <tr style="background-color: #f1f5f9; border-bottom: 1px solid #e2e8f0; font-size: 12px; font-weight: 600; color: #475569;">
-                        <th style="padding: 12px 16px; width: 22%;">Subject / Sender</th>
-                        <th style="padding: 12px 16px; width: 44%;">Summary & Deep Context</th>
-                        <th style="padding: 12px 16px; width: 17%;">Metrics & Data</th>
-                        <th style="padding: 12px 16px; width: 17%;">Entities & Value-Add</th>
-                    </tr>
-                </thead>
-                <tbody>
-        """
+    full_body_text = soup.get_text(separator=' ', strip=True)
+    
+    # --- DYNAMIC RULE ROUTING ---
+    
+    # 1. Marketing Monk Rule: Focus strictly on "LEAD STORY" or "Breaking News"
+    if "marketing monk" in sender:
+        if "lead story" in full_body_text.lower() or "breaking news" in full_body_text.lower():
+            print(f"🎯 Matched Marketing Monk filter: {subject}")
+            return f"\n\n--- MARKETING MONK ({subject}) ---\n{full_body_text[:4000]}\n"
+        return None
 
-        for idx, item in enumerate(items):
-            row_bg = "#ffffff" if idx % 2 == 0 else "#f8fafc"
-            
-            source_html = ""
-            if item['sources']:
-                source_html += "<div style='margin-top: 10px; font-size: 11px;'>"
-                for s_idx, src in enumerate(item['sources'], 1):
-                    source_html += f"""
-                    <span style="display: inline-block; background-color: #e2e8f0; padding: 2px 6px; border-radius: 4px; margin-right: 5px; margin-bottom: 4px;">
-                        <a href="{src}" target="_blank" style="color: #475569; text-decoration: none; font-weight: 500;">Source #{s_idx}</a>
-                    </span>
-                    """
-                source_html += "</div>"
+    # 2. Nalin Mehta / Moneycontrol Mailer Rule: Essay style linking to Moneycontrol -> Read More
+    elif "nalin mehta" in sender or "mailer.moneycontrol.com" in sender:
+        print(f"🎯 Matched Nalin Mehta / Moneycontrol digest: {subject}")
+        extracted_external_text = ""
+        for a in soup.find_all('a', href=True):
+            href = a['href']
+            if "moneycontrol.com" in href:
+                external_content = bypass_ads_and_click_read_more(href)
+                if len(external_content) > 200:
+                    extracted_external_text += f"\n[EXPANDED ARTICLE FROM LINK]\n{external_content[:3000]}\n"
+                    
+        return f"\n\n--- NALIN MEHTA / MONEYCONTROL ({subject}) ---\nEssay Body:\n{full_body_text[:2000]}\n{extracted_external_text}\n"
 
-            if item['metrics']:
-                metrics_html = "<ul style='margin: 0; padding-left: 14px; font-size: 12px; line-height: 1.4; color: #334155;'>"
-                for met in item['metrics']:
-                    metrics_html += f"<li style='margin-bottom: 4px;'>{met}</li>"
-                metrics_html += "</ul>"
-            else:
-                metrics_html = "<span style='color: #94a3b8; font-size: 11px;'>No metrics found</span>"
+    # 3. Entrackr Rule: Follow hyperlinks directly to read full articles
+    elif "entrackr.com" in sender or "entrackr" in sender:
+        print(f"🎯 Matched Entrackr newsletter: {subject}")
+        extracted_external_text = ""
+        for a in soup.find_all('a', href=True):
+            href = a['href']
+            if "entrackr.com" in href and "unsub" not in href:
+                external_content = bypass_ads_and_click_read_more(href)
+                if len(external_content) > 200:
+                    extracted_external_text += f"\n[ENTRACKR ARTICLE LINK CONTENT]\n{external_content[:3000]}\n"
+                    
+        return f"\n\n--- ENTRACKR ({subject}) ---\n{full_body_text[:1500]}\n{extracted_external_text}\n"
 
-            if item['insights']:
-                insights_html = "<div style='font-size: 12px; line-height: 1.4; color: #334155;'>"
-                for ins in item['insights']:
-                    insights_html += f"<div style='margin-bottom: 6px;'><strong>{ins.get('entity', '')}</strong>: <span style='color:#475569;'>{ins.get('value_add', '')}</span></div>"
-                insights_html += "</div>"
-            else:
-                insights_html = "<span style='color: #94a3b8; font-size: 11px;'>None flagged</span>"
+    # 4. ET AI Rule: Fall back to parsing the newsletter text body if links can't be resolved
+    elif "et ai" in sender or "economic times" in sender:
+        print(f"🎯 Matched ET AI digest (Fallback Mode): {subject}")
+        return f"\n\n--- ET AI DIGEST ({subject}) ---\n{full_body_text[:4000]}\n"
 
-            html_content += f"""
-            <tr style="background-color: {row_bg}; border-bottom: 1px solid #f1f5f9; vertical-align: top; font-size: 13px;">
-                <td style="padding: 16px; word-wrap: break-word;">
-                    <div style="font-weight: 600; color: #0f172a; margin-bottom: 4px; line-height: 1.3;">{item['subject']}</div>
-                    <div style="font-size: 11px; color: #64748b;">{item['sender']}</div>
-                </td>
-                <td style="padding: 16px; line-height: 1.5; color: #334155; word-wrap: break-word;">
-                    {item['summary']}
-                    {source_html}
-                </td>
-                <td style="padding: 16px; word-wrap: break-word;">
-                    {metrics_html}
-                </td>
-                <td style="padding: 16px; word-wrap: break-word;">
-                    {insights_html}
-                </td>
-            </tr>
-            """
+    # 5. a16z & General Deep Dives / Generic Inboxes
+    elif "a16z" in sender or "the arc" in sender or len(full_body_text) > 300:
+        print(f"🎯 Captured general long-form / deep dive: {subject}")
+        return f"\n\n--- DEEP CONTENT SOURCE ({subject}) ---\n{full_body_text[:4000]}\n"
+        
+    return None
 
-        html_content += """
-                </tbody>
-            </table>
-        </div>
-        """
+def fetch_and_parse_inbox():
+    print("📬 Connecting to IMAP using a rolling 24-hour window...")
+    mail = imaplib.IMAP4_SSL("imap.gmail.com")
+    mail.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
+    mail.select("inbox")
 
-    html_content += """
-        </div>
-    </body>
-    </html>
+    # Dynamic rolling 24-hour window to catch late arrivals like Marketing Monk
+    since_date = (datetime.now() - timedelta(hours=24)).strftime("%d-%b-%Y")
+    search_query = f'(SINCE "{since_date}" NOT FROM "{EMAIL_ADDRESS}")'
+    
+    status, messages = mail.search(None, search_query)
+    if status != 'OK' or not messages[0]:
+        print(f"No emails found in the last 24 hours (since {since_date}).")
+        return None
+
+    msg_nums = messages[0].split()
+    print(f"Found {len(msg_nums)} email(s) in the last 24 hours. Processing...")
+
+    consolidated_payload = ""
+    for num in msg_nums:
+        res, msg_data = mail.fetch(num, '(RFC822)')
+        if res != 'OK': continue
+        
+        for response_part in msg_data:
+            if isinstance(response_part, tuple):
+                msg = email.message_from_bytes(response_part[1])
+                processed_chunk = parse_email_content(msg)
+                if processed_chunk:
+                    consolidated_payload += processed_chunk
+
+    mail.logout()
+    return consolidated_payload
+
+def analyze_and_dispatch(raw_content):
+    if not raw_content or len(raw_content.strip()) < 50:
+        print("No actionable newsletter insights to process.")
+        return
+        
+    print("🧠 Piping intelligent payload to Gemini 3.5 Flash...")
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    
+    prompt = f"""
+    You are an elite venture capital research analyst running an automated curation desk.
+    
+    Raw Consolidated Newsletters & Expanded Articles:
+    {raw_content}
+    
+    Execution Protocol:
+    1. FILTER: Isolate high-value intelligence regarding startup fundings, VC investments, market shifts, and deep-tech trends. Ignore advertisements and promotions.
+    2. SYNTHESIZE: Extract core metrics, deal sizes, strategic highlights, and thesis points.
+    3. FORMAT: Output a clean, structured MECE Markdown briefing optimized for an investment partner.
     """
-    return html_content
-
-def build_plaintext_fallback(categories_data):
-    fallback_text = "DAILY SCUTTING DIGEST\n====================\n\n"
-    for cat_name, items in categories_data.items():
-        if not items:
-            continue
-        fallback_text += f"\n=== {cat_name.upper()} ===\n\n"
-        for item in items:
-            fallback_text += f"Subject: {item['subject']}\nSender: {item['sender']}\n"
-            fallback_text += f"Summary: {item['summary']}\n"
-            fallback_text += f"Metrics:\n"
-            for met in item['metrics']:
-                fallback_text += f" - {met}\n"
-            fallback_text += "Entities & Insights:\n"
-            for ins in item['insights']:
-                fallback_text += f" * {ins.get('entity', '')}: {ins.get('value_add', '')}\n"
-            fallback_text += f"Sources: {', '.join(item['sources'])}\n"
-            fallback_text += "-----------------------------------------\n"
-    return fallback_text
-
-def send_digest_email(html_content, text_content):
-    print("Preparing to send daily digest email...")
+    
+    response = client.models.generate_content(
+        model='gemini-3.5-flash',
+        contents=prompt
+    )
+    
+    report_text = response.text
+    
     msg = MIMEMultipart('alternative')
     msg['From'] = EMAIL_ADDRESS
     msg['To'] = EMAIL_ADDRESS
-    msg['Subject'] = "Daily VC & Markets Scouting Digest 🚀"
+    msg['Subject'] = "🚀 Curated Deep-Dive VC & Market Intelligence"
+    msg.attach(MIMEText(report_text, 'plain'))
     
-    msg.attach(MIMEText(text_content, 'plain', 'utf-8'))
-    msg.attach(MIMEText(html_content, 'html', 'utf-8'))
-
-    try:
-        server = smtplib.SMTP("smtp.gmail.com", 587)
-        server.starttls()
-        server.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
-        server.sendmail(EMAIL_ADDRESS, EMAIL_ADDRESS, msg.as_string())
-        server.close()
-        print("Success! Table structured digest sent.")
-    except Exception as e:
-        print(f"Failed to send email digest: {e}")
-
-def main():
-    if not EMAIL_ADDRESS or not EMAIL_PASSWORD:
-        print("Error: EMAIL_ADDRESS or EMAIL_PASSWORD secrets are missing.")
-        return
-
-    try:
-        mail = connect_to_inbox()
-        
-        yesterday = (datetime.date.today() - datetime.timedelta(days=1)).strftime("%d-%b-%Y")
-        search_criterion = f'(SINCE "{yesterday}" NOT FROM "{EMAIL_ADDRESS}")'
-        print(f"Searching for emails received since {yesterday} (excluding self-sent)...")
-        
-        status, messages = mail.search(None, search_criterion)
-        mail_ids = messages[0].split()
-
-        if not mail_ids:
-            print("No new emails found from the last 24 hours.")
-            return
-
-        print(f"Found {len(mail_ids)} email(s) in the last 24 hours.")
-        
-        LIMIT = 100
-        if len(mail_ids) > LIMIT:
-            print(f"⚠️ Extreme backlog detected! Limiting this run to the {LIMIT} most recent emails.")
-            mail_ids = mail_ids[-LIMIT:]
-
-        emails_to_evaluate = []
-        for mail_id in mail_ids:
-            res, msg_data = mail.fetch(mail_id, "(RFC822)")
-            for response_part in msg_data:
-                if isinstance(response_part, tuple):
-                    msg = email.message_from_bytes(response_part[1])
-                    subject = clean_header(msg["Subject"])
-                    sender = clean_header(msg["From"])
-                    text_body, html_body = get_email_content(msg)
-                    raw_content = text_body if text_body else "[HTML Content]"
-                    
-                    emails_to_evaluate.append({
-                        'id_idx': len(emails_to_evaluate),
-                        'mail_id': mail_id,
-                        'sender': sender,
-                        'subject': subject,
-                        'snippet': raw_content,
-                        'html_body': html_body,
-                        'msg': msg
-                    })
-
-        process_ids = batch_screen_emails(emails_to_evaluate)
-        
-        categories_data = {
-            "Venture Capital & Startups": [],
-            "Financial Markets & Economics": [],
-            "Marketing, Growth & D2C": [],
-            "Tech Infrastructure & Operations": [],
-            "Other News": []
-        }
-        
-        has_valuable_data = False
-
-        for em in emails_to_evaluate:
-            mail_id = em['mail_id']
-            idx = em['id_idx']
-            
-            if idx not in process_ids:
-                mail.store(mail_id, "+FLAGS", "\\Seen")
-                continue
-            
-            print(f"\n👉 Processing high-value news: '{em['subject']}' from {em['sender']}...")
-            
-            discovered_links = extract_valid_links(em['snippet'], em['html_body'])
-            scraped_data = {}
-            if discovered_links:
-                print(f"Discovered {len(discovered_links)} link(s). Scraping top 3...")
-                for link in discovered_links[:3]:
-                    scraped_text = scrape_url_content(link)
-                    
-                    if not scraped_text.startswith("[") and "Cloudflare" not in scraped_text:
-                        scraped_data[link] = scraped_text
-
-            analysis_raw = analyze_with_gemini(em['sender'], em['subject'], em['snippet'], scraped_data)
-            
-            try:
-                data = json.loads(analysis_raw)
-                target_cat = data.get("category", "Other News")
-                if target_cat not in categories_data:
-                    target_cat = "Other News"
-                
-                categories_data[target_cat].append({
-                    'subject': em['subject'],
-                    'sender': em['sender'],
-                    'summary': data.get("summary", "[No summary parsed]"),
-                    'metrics': data.get("metrics", []),
-                    'insights': data.get("insights", []),
-                    'sources': data.get("sources", [])
-                })
-                has_valuable_data = True
-                print("👉 Successfully parsed analysis JSON.")
-                mail.store(mail_id, "+FLAGS", "\\Seen")
-            except Exception as e:
-                print(f"👉 Error processing JSON mapping output: {e}. Output was:\n{analysis_raw}")
-
-        mail.close()
-        mail.logout()
-
-        if has_valuable_data:
-            html_email = build_html_template(categories_data)
-            text_email = build_plaintext_fallback(categories_data)
-            send_digest_email(html_email, text_email)
-        else:
-            print("No actionable news found in the last 24 hours. No digest email sent.")
-
-    except Exception as e:
-        print(f"An error occurred: {e}")
+    server = smtplib.SMTP("smtp.gmail.com", 587)
+    server.starttls()
+    server.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
+    server.sendmail(EMAIL_ADDRESS, EMAIL_ADDRESS, msg.as_string())
+    server.close()
+    print("Success! Consolidated intelligence brief dispatched.")
 
 if __name__ == "__main__":
-    main()
+    if not EMAIL_ADDRESS or not EMAIL_PASSWORD or not GEMINI_API_KEY:
+        print("Missing environment variables.")
+        exit(1)
+        
+    payload = fetch_and_parse_inbox()
+    if payload:
+        analyze_and_dispatch(payload)
+    else:
+        print("Inbox sweep complete. Zero new valid payloads.")
