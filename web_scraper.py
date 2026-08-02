@@ -212,7 +212,7 @@ def send_email_report(markdown_content):
         print(f"Failed to send email: {e}")
 
 if __name__ == "__main__":
-    if not EMAIL_ADDRESS or not EMAIL_PASSWORD or not GEMINI_API_KEY_SCRAPER:
+    if not EMAIL_ADDRESS or not EMAIL_PASSWORD or not GEMINI_API_KEY_WEB:
         print("Missing environment variables. Check your GitHub Secrets.")
         exit(1)
         
