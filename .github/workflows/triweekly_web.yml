@@ -1,40 +1,41 @@
-name: Daily Web Deal Desk
-
-permissions:
-  contents: write
+name: Run Web Scraper
 
 on:
   schedule:
-    # Runs at 16:05 UTC (9:35 PM IST) to avoid server bottlenecks
-    - cron: '5 16 * * *'
+    # Runs everyday at 5:05 PM UTC (9:35 PM IST)
+    - cron: '5 17 * * *'
   workflow_dispatch:
 
 jobs:
-  run-web:
+  run-scraper:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # Required for auto-committing memory state text files back to repo
     steps:
-      - name: Checkout repository
+      - name: Checkout Code
         uses: actions/checkout@v4
         
-      - name: Setup Python
+      - name: Set up Python
         uses: actions/setup-python@v5
-        with: 
-          python-version: '3.10'
-          # Removed the cache parameter to avoid file-matching errors
+        with:
+          python-version: '3.11'
           
-      - name: Install dependencies
-        run: pip install requests beautifulsoup4 google-genai markdown tenacity
-        
-      - name: Run Web Scraper
+      - name: Install Dependencies
+        run: |
+          pip install google-genai beautifulsoup4 requests markdown tenacity lxml
+          
+      - name: Run Web Scraper Script
         env:
           EMAIL_ADDRESS: ${{ secrets.EMAIL_ADDRESS }}
           EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
-          GEMINI_API_KEY_WEB: ${{ secrets.GEMINI_API_KEY_WEB }}
+          GEMINI_API_KEY_SCRAPER: ${{ secrets.GEMINI_API_KEY_SCRAPER }}
         run: python web_scraper.py
         
-      - name: Commit Memory
-        run: |
-          git config --global user.name 'github-actions[bot]'
+      - name: Commit Memory State Updates
+        uses: stefanzweifel/git-auto-commit-action@v5
+        with:
+          commit_message: "🤖 Auto-update web scraper headline memory state"
+          branch: main          git config --global user.name 'github-actions[bot]'
           git config --global user.email 'github-actions[bot]@users.noreply.github.com'
           git add last_headline_*.txt
           git commit -m "Update scraper memory" || exit 0
