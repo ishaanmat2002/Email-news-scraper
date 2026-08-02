@@ -12,7 +12,7 @@ from google.genai.errors import ServerError
 
 EMAIL_ADDRESS = os.environ.get("EMAIL_ADDRESS")
 EMAIL_PASSWORD = os.environ.get("EMAIL_PASSWORD")
-GEMINI_API_KEY_SCRAPER = os.environ.get("GEMINI_API_KEY_SCRAPER")
+GEMINI_API_KEY_WEB = os.environ.get("GEMINI_API_KEY_WEB")
 
 # Verified RSS Feed Sources
 SOURCES = {
