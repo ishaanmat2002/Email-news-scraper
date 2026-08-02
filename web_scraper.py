@@ -128,7 +128,7 @@ def analyze_with_pro(combined_raw_news):
         return None
         
     print("\n🧠 Piping payload to Gemini 3.5 Flash...")
-    client = genai.Client(api_key=GEMINI_API_KEY_SCRAPER)
+    client = genai.Client(api_key=GEMINI_API_KEY_WEB)
     
     prompt = f"""
     You are an elite venture capital analyst running an automated deal flow desk.
