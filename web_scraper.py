@@ -139,8 +139,8 @@ def analyze_with_pro(combined_raw_news):
     Execution Protocol:
     1. FILTER: Extract only news relevant to startup funding rounds, M&A, and broader macroeconomic tech trends.
     2. DEDUPLICATE: Cross-reference entries. If multiple sources report the same deal, merge details and drop duplicates.
-    3. EXTRACT: Rely strictly on provided text to identify funding amounts, lead investors, and valuations. Do not hallucinate.
-    4. FORMAT: Output a clean, structured MECE Markdown Investment Brief. Group into 'Deals & Funding' and 'Macro & Markets'. Use bullet points and include responsive Markdown tables for metrics comparison.
+    3. EXTRACT: Rely strictly on provided text to identify funding amounts, lead investors, and valuations, and the exact nature of the business (what they do in slightly simpler languagr. Do not hallucinate.
+    4. FORMAT: Output a clean, structured MECE Markdown Investment Brief. Group into 'Deals & Funding' and 'Macro & Markets'. Use bullet points and include responsive Markdown tables for metrics comparison. In this table, do mention nature of business.
     """
     
     response = client.models.generate_content(
