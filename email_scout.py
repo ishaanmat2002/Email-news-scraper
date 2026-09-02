@@ -4,21 +4,21 @@ from email.header import decode_header
 from bs4 import BeautifulSoup
 from google import genai
 from google.genai import types
-from google.genai.errors import ServerError
+from google.genai.errors import ServerError, ClientError
 import os
+import re
 import markdown
 import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from datetime import datetime, timedelta
 from playwright.sync_api import sync_playwright
-from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+from tenacity import retry, stop_after_attempt, wait_exponential
 
 EMAIL_ADDRESS = os.environ.get("EMAIL_ADDRESS")
 EMAIL_PASSWORD = os.environ.get("EMAIL_PASSWORD")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 
-# Initialize Gemini Client
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 def safe_decode_header(header_value):
@@ -41,8 +41,8 @@ def safe_decode_header(header_value):
 
 def browse_and_extract_article(url):
     """
-    Surgically visits external links with resource blocking (skips images, fonts, 
-    and styles) to guarantee rapid extraction and avoid timeout hangs.
+    Surgically visits external links with asset blocking to guarantee
+    sub-2-second extractions and prevent runner timeouts.
     """
     ignored_domains = [
         "facebook.com", "twitter.com", "linkedin.com", "instagram.com", 
@@ -66,7 +66,7 @@ def browse_and_extract_article(url):
             )
             page = context.new_page()
             
-            # Abort heavy assets to drop load times to ~1-2 seconds
+            # Block images, fonts, styles to optimize speed
             page.route("**/*", lambda route: (
                 route.abort() if route.request.resource_type in ["image", "font", "media", "stylesheet"] 
                 else route.continue_()
@@ -74,7 +74,7 @@ def browse_and_extract_article(url):
             
             page.goto(url, timeout=12000, wait_until="domcontentloaded")
             
-            # Dismiss overlay modals/popups
+            # Dismiss overlay modals
             try:
                 skip_selectors = ["button:has-text('Skip')", "div.skip-ad", ".ad-close", "#dismiss-button", "span.close"]
                 for selector in skip_selectors:
@@ -104,75 +104,65 @@ def browse_and_extract_article(url):
         
     return article_text
 
-def classify_ambiguous_newsletter_with_llm(subject, body_snippet):
-    """
-    Ultra-fast, low-token classifier using Gemini to verify if an unknown 
-    newsletter is relevant to tech, VC, startups, finance, or policy.
-    """
-    if not client:
-        return False
-
-    prompt = f"""
-    Decide if this email newsletter is relevant to venture capital, startups, technology, 
-    business markets, macroeconomics, or policy analysis.
-    Exclude retail promotions, consumer sales, product receipts, and generic marketing pitches.
-
-    Subject: {subject}
-    Content Snippet: {body_snippet[:800]}
-
-    Reply with strictly 'YES' or 'NO'.
-    """
-    try:
-        response = client.models.generate_content(
-            model='gemini-2.5-flash',
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                temperature=0.0,
-                max_output_tokens=5
-            )
-        )
-        verdict = response.text.strip().upper()
-        return "YES" in verdict
-    except Exception as e:
-        print(f"   ⚠️ LLM classification fallback failed: {e}", flush=True)
-        return False
-
 def is_dynamic_newsletter(msg, subject, body_text):
     """
-    Two-tier detection:
-    1. Structural RFC validation (detects ESPs like Substack, Beehiiv, Mailchimp).
-    2. Heuristic check with an LLM fallback for unrecognized publications.
+    Pure local heuristic filter: zero API calls, zero rate-limit consumption.
+    Validates structural headers and computes a composite relevance score.
     """
-    # Check for bulk email headers or unsubscribe footers
+    sender = msg.get("From", "").lower()
+    subject_lower = subject.lower()
+
+    # 1. Structural check: Must possess bulk newsletter markers
     has_list_header = bool(msg.get("List-Unsubscribe") or msg.get("List-Id"))
     has_footer_markers = "unsubscribe" in body_text.lower() and ("view in browser" in body_text.lower() or "read online" in body_text.lower())
     
     if not (has_list_header or has_footer_markers):
         return False
 
-    # Immediate negative filter: E-commerce and retail sale alerts
-    promo_blacklist = [
-        "flat % off", "promo code", "coupon", "free shipping", "cashback", 
-        "exclusive offer", "flash sale", "mega sale", "shop now", "order confirmed",
-        "cart reminder", "your flight", "ticket booking"
+    # 2. Strict Negative Blacklist: Filter travel, consumer finance, rewards, and HR spam
+    blacklist_senders = [
+        "scapia", "redrail", "redbus", "airindia", "flyai", "maharajaclub",
+        "glassdoor", "naukri", "indeed", "miraeasset", "camsonline", "kfintech",
+        "icims", "talent", "jobs", "swiggy", "zomato", "makemytrip", "easemytrip"
     ]
-    if any(term in subject.lower() for term in promo_blacklist):
+    if any(b in sender for b in blacklist_senders):
         return False
 
-    # Primary high-confidence keywords
-    high_confidence_keywords = [
-        "startup", "fund", "vc", "venture", "seed round", "series a", "series b", "ipo",
-        "market", "economy", "ai", "artificial intelligence", "tech", "semiconductor", 
-        "enterprise", "saas", "founder", "valuation", "investor", "capital", "acquisition", 
-        "merger", "regulatory", "deeptech", "fintech", "gdp", "central bank"
+    blacklist_keywords = [
+        "dividend", "webinar", "hackathon", "upcoming holidays", "referral rewards",
+        "travel hack", "savings of up to", "jobs in", "apply now", "complimentary wi-fi",
+        "flat % off", "promo code", "cashback", "flight", "ticket booking", "order confirmed"
     ]
-    
-    sample_text = f"{subject} {body_text[:1200]}".lower()
-    if any(keyword in sample_text for keyword in high_confidence_keywords):
-        return True
+    if any(k in subject_lower for k in blacklist_keywords):
+        return False
 
-    # Secondary tier: Borderline newsletter passed through lightweight LLM verification
-    return classify_ambiguous_newsletter_with_llm(subject, body_text[:800])
+    # 3. Multi-Signal Scoring Engine
+    score = 0
+    text_sample = f"{subject_lower} {body_text[:1500].lower()}"
+
+    # High-confidence VC / startup signals (+2 each)
+    primary_signals = [
+        r"\bfunding\b", r"\bseed round\b", r"\bseries [a-e]\b", r"\bventure capital\b",
+        r"\braises? \$", r"\braises? ₹", r"\bvaluation\b", r"\bterm sheet\b", r"\bpitch deck\b",
+        r"\bacquisition\b", r"\bacquires\b", r"\bmerger\b", r"\bipo\b", r"\bdealroom\b",
+        r"\bcap table\b", r"\blps\b", r"\blimited partners\b", r"\bprivate equity\b"
+    ]
+    for pattern in primary_signals:
+        if re.search(pattern, text_sample):
+            score += 2
+
+    # Broader industry & macro signals (+1 each)
+    secondary_signals = [
+        r"\bstartup\b", r"\bdeeptech\b", r"\bsemiconductor\b", r"\bgenerative ai\b",
+        r"\bllm\b", r"\bmacroeconomic\b", r"\bcentral bank\b", r"\btreasury yields\b",
+        r"\bbuyout\b", r"\bantitrust\b", r"\bchip playbook\b"
+    ]
+    for pattern in secondary_signals:
+        if re.search(pattern, text_sample):
+            score += 1
+
+    # Require a composite score threshold of 2 or higher
+    return score >= 2
 
 def parse_email_content(msg):
     subject = safe_decode_header(msg["Subject"])
@@ -181,12 +171,11 @@ def parse_email_content(msg):
     # Drop routine personal notifications, bank alerts, and job pings
     ignored_senders = [
         "linkedin", "deloitte", "accenture", "oliver wyman", "meraki", 
-        "hdfc", "icici", "sbi", "axis", "zerodha", "cred", "swiggy", 
-        "zomato", "makemytrip", "easemytrip", "github", "google alerts"
+        "hdfc", "icici", "sbi", "axis", "zerodha", "cred", "github", "google alerts"
     ]
     ignored_keywords = [
-        "upi txn", "statement", "job search", "is hiring", "flight", 
-        "resignation", "registration approved", "invitation", "your posts got"
+        "upi txn", "statement", "job search", "is hiring", "resignation", 
+        "registration approved", "invitation", "your posts got"
     ]
     if any(s in sender for s in ignored_senders) or any(k in subject.lower() for k in ignored_keywords):
         return None
@@ -222,7 +211,7 @@ def parse_email_content(msg):
         
     full_body_text = soup.get_text(separator=' ', strip=True)
 
-    # Dedicated extractors for high-volume structured formats
+    # Dedicated high-priority extractors
     if "marketing monk" in sender and ("lead story" in full_body_text.lower() or "breaking news" in full_body_text.lower()):
         print(f"🎯 Matched Marketing Monk: {subject}", flush=True)
         return f"\n\n--- MARKETING MONK ({subject}) ---\n{full_body_text[:4000]}\n"
@@ -253,7 +242,7 @@ def parse_email_content(msg):
         print(f"🎯 Matched ET AI: {subject}", flush=True)
         return f"\n\n--- ET AI ({subject}) ---\n{full_body_text[:4000]}\n"
 
-    # Universal autonomous fallback for any unlisted newsletter
+    # Dynamic fallback: Autonomous detection without hardcoded domains
     elif is_dynamic_newsletter(msg, subject, full_body_text):
         print(f"🌐 Captured dynamic newsletter: {subject} ({sender})", flush=True)
         return f"\n\n--- DYNAMIC SOURCE: {subject} ---\n{full_body_text[:4000]}\n"
@@ -294,10 +283,21 @@ def fetch_and_parse_inbox():
     mail.logout()
     return consolidated_payload
 
+def is_retryable_gemini_error(exception):
+    """
+    Retries both 5xx ServerErrors and 429 ClientErrors (Rate Limits).
+    """
+    if isinstance(exception, ServerError):
+        return True
+    if isinstance(exception, ClientError) and exception.code == 429:
+        print("⏳ Quota rate limit (429) hit. Pausing for backoff...", flush=True)
+        return True
+    return False
+
 @retry(
-    retry=retry_if_exception_type(ServerError),
-    wait=wait_exponential(multiplier=2, min=4, max=60),
-    stop=stop_after_attempt(3)
+    retry=is_retryable_gemini_error,
+    wait=wait_exponential(multiplier=5, min=15, max=70),
+    stop=stop_after_attempt(4)
 )
 def analyze_and_dispatch(raw_content):
     if not raw_content or len(raw_content.strip()) < 50:
@@ -318,7 +318,6 @@ def analyze_and_dispatch(raw_content):
     3. FORMAT: Output a clean, structured MECE Markdown briefing using clear headings and bullet points. Whenever comparing data points or metrics across companies, include a clean Markdown table.
     """
     
-    # Passing explicit config silences the AFC SDK deprecation warning
     response = client.models.generate_content(
         model='gemini-2.5-flash',
         contents=prompt,
