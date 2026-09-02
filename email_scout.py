@@ -3,6 +3,8 @@ import email
 from email.header import decode_header
 from bs4 import BeautifulSoup
 from google import genai
+from google.genai import types
+from google.genai.errors import ServerError
 import os
 import markdown
 import smtplib
@@ -11,11 +13,13 @@ from email.mime.text import MIMEText
 from datetime import datetime, timedelta
 from playwright.sync_api import sync_playwright
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
-from google.genai.errors import ServerError
 
 EMAIL_ADDRESS = os.environ.get("EMAIL_ADDRESS")
 EMAIL_PASSWORD = os.environ.get("EMAIL_PASSWORD")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+
+# Initialize Gemini Client
+client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 def safe_decode_header(header_value):
     if not header_value:
@@ -37,10 +41,13 @@ def safe_decode_header(header_value):
 
 def browse_and_extract_article(url):
     """
-    Surgical link processor: Ensures it only follows valid article paths 
-    and handles ad-overlay dismissal plus 'Read More' expansion.
+    Surgically visits external links with resource blocking (skips images, fonts, 
+    and styles) to guarantee rapid extraction and avoid timeout hangs.
     """
-    ignored_domains = ["facebook.com", "twitter.com", "linkedin.com", "instagram.com", "youtube.com", "t.co", "unsub", "mailto:", "tel:"]
+    ignored_domains = [
+        "facebook.com", "twitter.com", "linkedin.com", "instagram.com", 
+        "youtube.com", "t.co", "unsub", "mailto:", "tel:", "awstrack.me"
+    ]
     if not url or not url.startswith("http") or any(d in url.lower() for d in ignored_domains):
         return ""
     
@@ -48,34 +55,44 @@ def browse_and_extract_article(url):
     if clean_url in ["https://entrackr.com", "https://www.moneycontrol.com", "https://moneycontrol.com", "https://www.entrackr.com"]:
         return ""
 
-    print(f"   🌐 Surgical browser navigation to article: {url}")
+    print(f"   🌐 Navigating to article: {url}", flush=True)
     article_text = ""
     
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
-            context = browser.new_context(user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            context = browser.new_context(
+                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+            )
             page = context.new_page()
             
-            page.goto(url, timeout=25000, wait_until="domcontentloaded")
+            # Abort heavy assets to drop load times to ~1-2 seconds
+            page.route("**/*", lambda route: (
+                route.abort() if route.request.resource_type in ["image", "font", "media", "stylesheet"] 
+                else route.continue_()
+            ))
             
-            # Dismiss pop-up ad overlays
+            page.goto(url, timeout=12000, wait_until="domcontentloaded")
+            
+            # Dismiss overlay modals/popups
             try:
                 skip_selectors = ["button:has-text('Skip')", "div.skip-ad", ".ad-close", "#dismiss-button", "span.close"]
                 for selector in skip_selectors:
-                    if page.locator(selector).is_visible(timeout=1500):
-                        page.locator(selector).first.click()
+                    loc = page.locator(selector)
+                    if loc.first.is_visible(timeout=800):
+                        loc.first.click()
                         break
             except Exception:
                 pass 
                 
-            # Click 'Read More' buttons if collapsed
+            # Expand read-more accordions
             try:
                 read_more_selectors = ["text=Read More", "text=READ MORE", ".read-more-btn", "a:has-text('Full Story')"]
                 for selector in read_more_selectors:
-                    if page.locator(selector).is_visible(timeout=1500):
-                        page.locator(selector).first.click()
-                        page.wait_for_timeout(1000) 
+                    loc = page.locator(selector)
+                    if loc.first.is_visible(timeout=800):
+                        loc.first.click()
+                        page.wait_for_timeout(500) 
                         break
             except Exception:
                 pass 
@@ -83,93 +100,168 @@ def browse_and_extract_article(url):
             article_text = page.locator("body").inner_text()
             browser.close()
     except Exception as e:
-        print(f"   Browser navigation error for {url}: {e}")
+        print(f"   ⚠️ Navigation skipped or timed out: {e}", flush=True)
         
     return article_text
+
+def classify_ambiguous_newsletter_with_llm(subject, body_snippet):
+    """
+    Ultra-fast, low-token classifier using Gemini to verify if an unknown 
+    newsletter is relevant to tech, VC, startups, finance, or policy.
+    """
+    if not client:
+        return False
+
+    prompt = f"""
+    Decide if this email newsletter is relevant to venture capital, startups, technology, 
+    business markets, macroeconomics, or policy analysis.
+    Exclude retail promotions, consumer sales, product receipts, and generic marketing pitches.
+
+    Subject: {subject}
+    Content Snippet: {body_snippet[:800]}
+
+    Reply with strictly 'YES' or 'NO'.
+    """
+    try:
+        response = client.models.generate_content(
+            model='gemini-2.5-flash',
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                temperature=0.0,
+                max_output_tokens=5
+            )
+        )
+        verdict = response.text.strip().upper()
+        return "YES" in verdict
+    except Exception as e:
+        print(f"   ⚠️ LLM classification fallback failed: {e}", flush=True)
+        return False
+
+def is_dynamic_newsletter(msg, subject, body_text):
+    """
+    Two-tier detection:
+    1. Structural RFC validation (detects ESPs like Substack, Beehiiv, Mailchimp).
+    2. Heuristic check with an LLM fallback for unrecognized publications.
+    """
+    # Check for bulk email headers or unsubscribe footers
+    has_list_header = bool(msg.get("List-Unsubscribe") or msg.get("List-Id"))
+    has_footer_markers = "unsubscribe" in body_text.lower() and ("view in browser" in body_text.lower() or "read online" in body_text.lower())
+    
+    if not (has_list_header or has_footer_markers):
+        return False
+
+    # Immediate negative filter: E-commerce and retail sale alerts
+    promo_blacklist = [
+        "flat % off", "promo code", "coupon", "free shipping", "cashback", 
+        "exclusive offer", "flash sale", "mega sale", "shop now", "order confirmed",
+        "cart reminder", "your flight", "ticket booking"
+    ]
+    if any(term in subject.lower() for term in promo_blacklist):
+        return False
+
+    # Primary high-confidence keywords
+    high_confidence_keywords = [
+        "startup", "fund", "vc", "venture", "seed round", "series a", "series b", "ipo",
+        "market", "economy", "ai", "artificial intelligence", "tech", "semiconductor", 
+        "enterprise", "saas", "founder", "valuation", "investor", "capital", "acquisition", 
+        "merger", "regulatory", "deeptech", "fintech", "gdp", "central bank"
+    ]
+    
+    sample_text = f"{subject} {body_text[:1200]}".lower()
+    if any(keyword in sample_text for keyword in high_confidence_keywords):
+        return True
+
+    # Secondary tier: Borderline newsletter passed through lightweight LLM verification
+    return classify_ambiguous_newsletter_with_llm(subject, body_text[:800])
 
 def parse_email_content(msg):
     subject = safe_decode_header(msg["Subject"])
     sender = msg.get("From", "").lower()
     
+    # Drop routine personal notifications, bank alerts, and job pings
+    ignored_senders = [
+        "linkedin", "deloitte", "accenture", "oliver wyman", "meraki", 
+        "hdfc", "icici", "sbi", "axis", "zerodha", "cred", "swiggy", 
+        "zomato", "makemytrip", "easemytrip", "github", "google alerts"
+    ]
+    ignored_keywords = [
+        "upi txn", "statement", "job search", "is hiring", "flight", 
+        "resignation", "registration approved", "invitation", "your posts got"
+    ]
+    if any(s in sender for s in ignored_senders) or any(k in subject.lower() for k in ignored_keywords):
+        return None
+
     html_content = ""
     raw_text = ""
-    
     if msg.is_multipart():
         for part in msg.walk():
             ctype = part.get_content_type()
             payload = part.get_payload(decode=True)
             if payload:
                 try:
-                    decoded_payload = payload.decode('utf-8', errors='ignore')
+                    decoded = payload.decode('utf-8', errors='ignore')
                 except Exception:
-                    decoded_payload = payload.decode('latin-1', errors='ignore')
-                    
+                    decoded = payload.decode('latin-1', errors='ignore')
                 if ctype == "text/html":
-                    html_content += decoded_payload
+                    html_content += decoded
                 elif ctype == "text/plain":
-                    raw_text += decoded_payload
+                    raw_text += decoded
     else:
         payload = msg.get_payload(decode=True)
         if payload:
             try:
-                decoded_payload = payload.decode('utf-8', errors='ignore')
+                decoded = payload.decode('utf-8', errors='ignore')
             except Exception:
-                decoded_payload = payload.decode('latin-1', errors='ignore')
-            html_content = decoded_payload
-            raw_text = decoded_payload
+                decoded = payload.decode('latin-1', errors='ignore')
+            html_content = decoded
+            raw_text = decoded
 
     soup = BeautifulSoup(html_content if html_content else raw_text, 'html.parser')
     for tag in soup(["script", "style", "nav", "footer", "aside"]):
         tag.decompose()
         
     full_body_text = soup.get_text(separator=' ', strip=True)
-    
-    # --- PRECISION ROUTING RULES ---
-    
-    if "marketing monk" in sender:
-        if "lead story" in full_body_text.lower() or "breaking news" in full_body_text.lower():
-            print(f"🎯 Matched Marketing Monk filter: {subject}")
-            return f"\n\n--- MARKETING MONK ({subject}) ---\n{full_body_text[:4000]}\n"
-        return None
+
+    # Dedicated extractors for high-volume structured formats
+    if "marketing monk" in sender and ("lead story" in full_body_text.lower() or "breaking news" in full_body_text.lower()):
+        print(f"🎯 Matched Marketing Monk: {subject}", flush=True)
+        return f"\n\n--- MARKETING MONK ({subject}) ---\n{full_body_text[:4000]}\n"
 
     elif "nalin mehta" in sender or "mailer.moneycontrol.com" in sender:
-        print(f"🎯 Matched Nalin Mehta / Moneycontrol digest: {subject}")
-        extracted_external_text = ""
+        print(f"🎯 Matched Moneycontrol digest: {subject}", flush=True)
+        extracted_text = ""
         for a in soup.find_all('a', href=True):
-            href = a['href']
-            if "moneycontrol.com" in href:
-                content = browse_and_extract_article(href)
+            if "moneycontrol.com" in a['href'] and "article" in a['href']:
+                content = browse_and_extract_article(a['href'])
                 if len(content) > 300:
-                    extracted_external_text += f"\n[MONEYCONTROL ARTICLE CONTENT]\n{content[:3000]}\n"
+                    extracted_text += f"\n[MONEYCONTROL ARTICLE CONTENT]\n{content[:3000]}\n"
                     break
-                    
-        return f"\n\n--- NALIN MEHTA / MONEYCONTROL ({subject}) ---\nEssay Body:\n{full_body_text[:2000]}\n{extracted_external_text}\n"
+        return f"\n\n--- MONEYCONTROL ({subject}) ---\nEssay Body:\n{full_body_text[:2000]}\n{extracted_text}\n"
 
-    elif "entrackr.com" in sender or "entrackr" in sender:
-        print(f"🎯 Matched Entrackr newsletter: {subject}")
-        extracted_external_text = ""
+    elif "entrackr" in sender:
+        print(f"🎯 Matched Entrackr: {subject}", flush=True)
+        extracted_text = ""
         for a in soup.find_all('a', href=True):
-            href = a['href']
-            if "entrackr.com" in href and len(href) > 25:
-                content = browse_and_extract_article(href)
+            if "entrackr.com" in a['href'] and len(a['href']) > 30 and not a['href'].endswith("entrackr.com/"):
+                content = browse_and_extract_article(a['href'])
                 if len(content) > 300:
-                    extracted_external_text += f"\n[ENTRACKR ARTICLE CONTENT]\n{content[:3000]}\n"
+                    extracted_text += f"\n[ENTRACKR ARTICLE CONTENT]\n{content[:3000]}\n"
                     break
-                    
-        return f"\n\n--- ENTRACKR ({subject}) ---\n{full_body_text[:1500]}\n{extracted_external_text}\n"
+        return f"\n\n--- ENTRACKR ({subject}) ---\n{full_body_text[:1500]}\n{extracted_text}\n"
 
     elif "et ai" in sender or "economic times" in sender:
-        print(f"🎯 Matched ET AI digest (Fallback Mode): {subject}")
-        return f"\n\n--- ET AI DIGEST ({subject}) ---\n{full_body_text[:4000]}\n"
+        print(f"🎯 Matched ET AI: {subject}", flush=True)
+        return f"\n\n--- ET AI ({subject}) ---\n{full_body_text[:4000]}\n"
 
-    elif "a16z" in sender or "the arc" in sender or len(full_body_text) > 300:
-        print(f"🎯 Captured deep content source: {subject}")
-        return f"\n\n--- DEEP CONTENT SOURCE ({subject}) ---\n{full_body_text[:4000]}\n"
-        
+    # Universal autonomous fallback for any unlisted newsletter
+    elif is_dynamic_newsletter(msg, subject, full_body_text):
+        print(f"🌐 Captured dynamic newsletter: {subject} ({sender})", flush=True)
+        return f"\n\n--- DYNAMIC SOURCE: {subject} ---\n{full_body_text[:4000]}\n"
+
     return None
 
 def fetch_and_parse_inbox():
-    print("📬 Connecting to IMAP using a rolling 24-hour window...")
+    print("📬 Connecting to IMAP using a rolling 24-hour window...", flush=True)
     mail = imaplib.IMAP4_SSL("imap.gmail.com")
     mail.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
     mail.select("inbox")
@@ -179,16 +271,18 @@ def fetch_and_parse_inbox():
     
     status, messages = mail.search(None, search_query)
     if status != 'OK' or not messages[0]:
-        print(f"No emails found in the last 24 hours (since {since_date}).")
+        print(f"No emails found in the last 24 hours (since {since_date}).", flush=True)
+        mail.logout()
         return None
 
     msg_nums = messages[0].split()
-    print(f"Found {len(msg_nums)} email(s) in the last 24 hours. Processing...")
+    print(f"Found {len(msg_nums)} email(s) in the last 24 hours. Processing...", flush=True)
 
     consolidated_payload = ""
     for num in msg_nums:
         res, msg_data = mail.fetch(num, '(RFC822)')
-        if res != 'OK': continue
+        if res != 'OK': 
+            continue
         
         for response_part in msg_data:
             if isinstance(response_part, tuple):
@@ -207,11 +301,10 @@ def fetch_and_parse_inbox():
 )
 def analyze_and_dispatch(raw_content):
     if not raw_content or len(raw_content.strip()) < 50:
-        print("No actionable newsletter insights to process.")
+        print("No actionable newsletter insights to process.", flush=True)
         return
         
-    print("🧠 Piping intelligent payload to Gemini 3.5 Flash...")
-    client = genai.Client(api_key=GEMINI_API_KEY)
+    print("🧠 Piping intelligent payload to Gemini...", flush=True)
     
     prompt = f"""
     You are an elite venture capital research analyst running an automated curation desk.
@@ -225,17 +318,19 @@ def analyze_and_dispatch(raw_content):
     3. FORMAT: Output a clean, structured MECE Markdown briefing using clear headings and bullet points. Whenever comparing data points or metrics across companies, include a clean Markdown table.
     """
     
+    # Passing explicit config silences the AFC SDK deprecation warning
     response = client.models.generate_content(
-        model='gemini-3.5-flash',
-        contents=prompt
+        model='gemini-2.5-flash',
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            temperature=0.2
+        )
     )
     
     markdown_report = response.text
     
-    # Convert Markdown to HTML and wrap tables in mobile-responsive container divs
+    # Convert Markdown to HTML and wrap tables in mobile-responsive containers
     html_body = markdown.markdown(markdown_report, extensions=['extra', 'nl2br', 'tables'])
-    
-    # Wrap standard <table> tags in a scrollable div for mobile phone responsiveness
     html_body = html_body.replace("<table>", "<div class=\"table-container\"><table>").replace("</table>", "</table></div>")
     
     styled_html = f"""
@@ -250,20 +345,16 @@ def analyze_and_dispatch(raw_content):
       ul {{ padding-left: 18px; }}
       li {{ margin-bottom: 8px; font-size: 14px; }}
       strong {{ color: #202124; }}
-      
-      /* MOBILE-RESPONSIVE SWIPEABLE TABLES */
       .table-container {{ width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; margin: 15px 0; border: 1px solid #e0e0e0; border-radius: 6px; }}
       table {{ width: 100%; border-collapse: collapse; font-size: 13px; text-align: left; background: #fff; }}
       th, td {{ padding: 10px 12px; border-bottom: 1px solid #eaeaea; }}
       th {{ background: #f1f3f4; color: #202124; font-weight: 600; white-space: nowrap; }}
       tr:last-child td {{ border-bottom: none; }}
-      
       @media screen and (max-width: 600px) {{
         .wrapper {{ padding: 12px; }}
         body {{ padding: 0; background: #ffffff; }}
         table, th, td {{ font-size: 12px; padding: 8px; }}
       }}
-      
       .footer {{ margin-top: 25px; font-size: 11px; color: #80868b; text-align: center; border-top: 1px solid #eaeaea; padding-top: 12px; }}
     </style>
     </head>
@@ -271,7 +362,7 @@ def analyze_and_dispatch(raw_content):
       <div class="wrapper">
         <h1>🚀 Executive VC Intelligence</h1>
         {html_body}
-        <div class="footer">Automated Virtual VC Pipeline • Powered by Gemini 3.5 Flash</div>
+        <div class="footer">Automated Virtual VC Pipeline • Powered by Gemini 2.5 Flash</div>
       </div>
     </body>
     </html>
@@ -289,15 +380,15 @@ def analyze_and_dispatch(raw_content):
     server.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
     server.sendmail(EMAIL_ADDRESS, EMAIL_ADDRESS, msg.as_string())
     server.close()
-    print("Success! Mobile-responsive HTML brief dispatched.")
+    print("Success! Mobile-responsive HTML brief dispatched.", flush=True)
 
 if __name__ == "__main__":
     if not EMAIL_ADDRESS or not EMAIL_PASSWORD or not GEMINI_API_KEY:
-        print("Missing environment variables.")
+        print("Missing environment variables.", flush=True)
         exit(1)
         
     payload = fetch_and_parse_inbox()
     if payload:
         analyze_and_dispatch(payload)
     else:
-        print("Inbox sweep complete. Zero new valid payloads.")
+        print("Inbox sweep complete. Zero new valid payloads.", flush=True)
