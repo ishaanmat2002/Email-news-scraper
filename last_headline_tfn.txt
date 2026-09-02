@@ -1,1 +1,1 @@
-The hidden cost of bad ergonomics in high-growth teams
+Engineering at scale: The blueprint for building high-volume scoring engines featuring Saurabh Kumar
