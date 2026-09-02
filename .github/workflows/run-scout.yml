@@ -2,32 +2,33 @@ name: Run Email Scout
 
 on:
   schedule:
-    # Runs everyday at 4:23 PM UTC (which is exactly 9:53 PM IST)
-    # Staggered 15 minutes after your Web Scraper to eliminate API collision risks
+    # Runs everyday at 4:23 PM UTC (9:53 PM IST)
     - cron: '23 16 * * *'
-  workflow_dispatch: # Keeps the manual "Run workflow" button active
+  workflow_dispatch: # Keeps manual trigger button active
 
 jobs:
   run-scout:
     runs-on: ubuntu-22.04
+    timeout-minutes: 15  # Prevents hung runs from burning monthly runner minutes
+
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
-        
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-          
+
       - name: Install Dependencies
         run: |
+          pip install --upgrade pip
           pip install google-genai beautifulsoup4 requests markdown playwright tenacity
-          playwright install chromium
+          playwright install --with-deps chromium
 
-          
-          
       - name: Run Email Scout Script
         env:
+          PYTHONUNBUFFERED: '1'
           EMAIL_ADDRESS: ${{ secrets.EMAIL_ADDRESS }}
           EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
