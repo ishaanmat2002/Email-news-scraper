@@ -161,14 +161,12 @@ def is_dynamic_newsletter(msg, subject, body_text):
         if re.search(pattern, text_sample):
             score += 1
 
-    # Require a composite score threshold of 2 or higher
     return score >= 2
 
 def parse_email_content(msg):
     subject = safe_decode_header(msg["Subject"])
     sender = msg.get("From", "").lower()
     
-    # Drop routine personal notifications, bank alerts, and job pings
     ignored_senders = [
         "linkedin", "deloitte", "accenture", "oliver wyman", "meraki", 
         "hdfc", "icici", "sbi", "axis", "zerodha", "cred", "github", "google alerts"
@@ -211,7 +209,6 @@ def parse_email_content(msg):
         
     full_body_text = soup.get_text(separator=' ', strip=True)
 
-    # Dedicated high-priority extractors
     if "marketing monk" in sender and ("lead story" in full_body_text.lower() or "breaking news" in full_body_text.lower()):
         print(f"🎯 Matched Marketing Monk: {subject}", flush=True)
         return f"\n\n--- MARKETING MONK ({subject}) ---\n{full_body_text[:4000]}\n"
@@ -242,7 +239,6 @@ def parse_email_content(msg):
         print(f"🎯 Matched ET AI: {subject}", flush=True)
         return f"\n\n--- ET AI ({subject}) ---\n{full_body_text[:4000]}\n"
 
-    # Dynamic fallback: Autonomous detection without hardcoded domains
     elif is_dynamic_newsletter(msg, subject, full_body_text):
         print(f"🌐 Captured dynamic newsletter: {subject} ({sender})", flush=True)
         return f"\n\n--- DYNAMIC SOURCE: {subject} ---\n{full_body_text[:4000]}\n"
@@ -319,18 +315,30 @@ def analyze_and_dispatch(raw_content):
     """
     
     response = client.models.generate_content(
-        model='gemini-2.5-flash',
+        model="gemini-2.5-flash",
         contents=prompt,
         config=types.GenerateContentConfig(
-            temperature=0.2
+            max_output_tokens=8192
         )
     )
-    
-    markdown_report = response.text
+
+    if not response.candidates:
+        raise RuntimeError("Gemini returned no candidates.")
+
+    candidate = response.candidates[0]
+    finish_reason = getattr(candidate.finish_reason, "name", str(candidate.finish_reason))
+
+    # Halt execution if generation cut off prematurely
+    if finish_reason not in ("STOP", "FinishReason.STOP"):
+        raise RuntimeError(
+            f"Generation failed to finish cleanly. Reason: {finish_reason}"
+        )
+
+    markdown_report = candidate.content.parts[0].text
     
     # Convert Markdown to HTML and wrap tables in mobile-responsive containers
     html_body = markdown.markdown(markdown_report, extensions=['extra', 'nl2br', 'tables'])
-    html_body = html_body.replace("<table>", "<div class=\"table-container\"><table>").replace("</table>", "</table></div>")
+    html_body = html_body.replace("<table>", '<div class="table-container"><table>').replace("</table>", "</table></div>")
     
     styled_html = f"""
     <html>
