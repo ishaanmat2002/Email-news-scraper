@@ -302,7 +302,7 @@ def analyze_and_dispatch(raw_content):
         
     print("🧠 Piping intelligent payload to Gemini...", flush=True)
     
-    prompt = f"""
+   prompt = f"""
     You are an elite venture capital research analyst running an automated daily curation desk.
     
     Raw Consolidated Newsletters & Expanded Articles:
@@ -339,7 +339,7 @@ def analyze_and_dispatch(raw_content):
             f"Generation failed to finish cleanly. Reason: {finish_reason}"
         )
 
-    markdown_report = response.text
+    markdown_report = candidate.content.parts[0].text
     
     # Convert Markdown to HTML and wrap tables in mobile-responsive containers
     html_body = markdown.markdown(markdown_report, extensions=['extra', 'nl2br', 'tables'])
@@ -393,14 +393,3 @@ def analyze_and_dispatch(raw_content):
     server.sendmail(EMAIL_ADDRESS, EMAIL_ADDRESS, msg.as_string())
     server.close()
     print("Success! Mobile-responsive HTML brief dispatched.", flush=True)
-
-if __name__ == "__main__":
-    if not EMAIL_ADDRESS or not EMAIL_PASSWORD or not GEMINI_API_KEY:
-        print("Missing environment variables.", flush=True)
-        exit(1)
-        
-    payload = fetch_and_parse_inbox()
-    if payload:
-        analyze_and_dispatch(payload)
-    else:
-        print("Inbox sweep complete. Zero new valid payloads.", flush=True)
