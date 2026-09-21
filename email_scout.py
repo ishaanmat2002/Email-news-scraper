@@ -295,6 +295,11 @@ def is_retryable_gemini_error(exception):
     wait=wait_exponential(multiplier=5, min=15, max=70),
     stop=stop_after_attempt(4)
 )
+@retry(
+    retry=is_retryable_gemini_error,
+    wait=wait_exponential(multiplier=5, min=15, max=70),
+    stop=stop_after_attempt(4)
+)
 def analyze_and_dispatch(raw_content):
     if not raw_content or len(raw_content.strip()) < 50:
         print("No actionable newsletter insights to process.", flush=True)
@@ -303,25 +308,29 @@ def analyze_and_dispatch(raw_content):
     print("🧠 Piping intelligent payload to Gemini...", flush=True)
     
     prompt = f"""
-    You are an elite venture capital research analyst running an automated curation desk.
+    You are an elite venture capital research analyst running an automated daily curation desk.
     
     Raw Consolidated Newsletters & Expanded Articles:
     {raw_content}
     
     Execution Protocol:
-    1. FILTER: Isolate high-value intelligence regarding startup fundings, VC investments, market shifts, and deep-tech trends. Ignore advertisements and promotions.
-    2. SYNTHESIZE: Extract core metrics, deal sizes, strategic highlights, and thesis points.
-    3. FORMAT: Output a clean, structured MECE Markdown briefing using clear headings and bullet points. Whenever comparing data points or metrics across companies, include a clean Markdown table.
+    1. EXHAUSTIVE EXTRACTION: Extract EVERY startup funding round, venture capital deal, acquisition, and significant tech/macro shift mentioned in the source material. Do not truncate, omit, or limit to a "top" list.
+    2. MASTER DEALS TABLE: Place all funding rounds and deals into a comprehensive Markdown table:
+       | Company | Sector / Focus | Amount / Valuation | Lead Investors / Backers | Strategic Highlight |
+    3. THEMATIC SECTIONS: For any macro trends, regulatory changes, or AI developments that do not fit the funding table, document them in brief, high-density bullet points under clear category headers (e.g., ## AI & Deep Tech, ## Policy & Macro).
+    4. STYLE: Dense, factual, and strictly executive-ready. Avoid conversational preamble or meta-commentary.
     """
     
     response = client.models.generate_content(
         model="gemini-2.5-flash",
         contents=prompt,
         config=types.GenerateContentConfig(
-            max_output_tokens=8192
+            max_output_tokens=32768,
+            temperature=0.2,
+            thinking_config=types.ThinkingConfig(thinking_budget=0),
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True)
         )
     )
-
     if not response.candidates:
         raise RuntimeError("Gemini returned no candidates.")
 
