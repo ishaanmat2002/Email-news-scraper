@@ -295,11 +295,6 @@ def is_retryable_gemini_error(exception):
     wait=wait_exponential(multiplier=5, min=15, max=70),
     stop=stop_after_attempt(4)
 )
-@retry(
-    retry=is_retryable_gemini_error,
-    wait=wait_exponential(multiplier=5, min=15, max=70),
-    stop=stop_after_attempt(4)
-)
 def analyze_and_dispatch(raw_content):
     if not raw_content or len(raw_content.strip()) < 50:
         print("No actionable newsletter insights to process.", flush=True)
@@ -331,6 +326,7 @@ def analyze_and_dispatch(raw_content):
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True)
         )
     )
+
     if not response.candidates:
         raise RuntimeError("Gemini returned no candidates.")
 
@@ -343,7 +339,7 @@ def analyze_and_dispatch(raw_content):
             f"Generation failed to finish cleanly. Reason: {finish_reason}"
         )
 
-    markdown_report = candidate.content.parts[0].text
+    markdown_report = response.text
     
     # Convert Markdown to HTML and wrap tables in mobile-responsive containers
     html_body = markdown.markdown(markdown_report, extensions=['extra', 'nl2br', 'tables'])
