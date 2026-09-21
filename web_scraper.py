@@ -2,13 +2,14 @@ import requests
 import markdown
 from bs4 import BeautifulSoup
 from google import genai
+from google.genai import types
+from google.genai.errors import ServerError, ClientError
 import os
 import time
 import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
-from google.genai.errors import ServerError
+from tenacity import retry, stop_after_attempt, wait_exponential
 
 EMAIL_ADDRESS = os.environ.get("EMAIL_ADDRESS")
 EMAIL_PASSWORD = os.environ.get("EMAIL_PASSWORD")
@@ -81,7 +82,7 @@ def scrape_rss_source(config):
         articles_processed = 0
         
         for item in items:
-            if articles_processed >= 25: 
+            if articles_processed >= 20: 
                 break
                 
             title_elem = item.find('title')
@@ -118,16 +119,24 @@ def scrape_rss_source(config):
         
     return scraped_text
 
+def is_retryable_gemini_error(exception):
+    if isinstance(exception, ServerError):
+        return True
+    if isinstance(exception, ClientError) and exception.code == 429:
+        print("⏳ Quota rate limit (429) hit. Backing off...", flush=True)
+        return True
+    return False
+
 @retry(
-    retry=retry_if_exception_type(ServerError),
-    wait=wait_exponential(multiplier=2, min=4, max=60),
-    stop=stop_after_attempt(7)
+    retry=is_retryable_gemini_error,
+    wait=wait_exponential(multiplier=3, min=5, max=30),
+    stop=stop_after_attempt(3)
 )
 def analyze_with_pro(combined_raw_news):
     if not combined_raw_news or len(combined_raw_news.strip()) < 50: 
         return None
         
-    print("\n🧠 Piping payload to Gemini 3.5 Flash...")
+    print("\n🧠 Piping payload to Gemini 2.5 Flash...")
     client = genai.Client(api_key=GEMINI_API_KEY_WEB)
     
     prompt = f"""
@@ -138,16 +147,32 @@ def analyze_with_pro(combined_raw_news):
     
     Execution Protocol:
     1. FILTER: Extract only news relevant to startup funding rounds, M&A, and broader macroeconomic tech trends.
-    2. DEDUPLICATE: Cross-reference entries. If multiple sources report the same deal, merge details and drop duplicates.
-    3. EXTRACT: Rely strictly on provided text to identify funding amounts, lead investors, and valuations, and the exact nature of the business (what they do in slightly simpler languagr. Do not hallucinate.
-    4. FORMAT: Output a clean, structured MECE Markdown Investment Brief. Group into 'Deals & Funding' and 'Macro & Markets'. Use bullet points and include responsive Markdown tables for metrics comparison. In this table, do mention nature of business.
+    2. DEDUPLICATE: Cross-reference entries across feeds. If multiple sources report the same deal, merge details and drop duplicates.
+    3. MASTER TABLE: Format all funding rounds into a clean Markdown table with these columns:
+       | Company | Nature of Business (Simple description) | Sector | Amount / Valuation | Lead Investors / Backers |
+    4. THEMATIC SECTIONS: Group non-funding macro and policy shifts into bullet points under clear headers.
+    5. STYLE: Dense, factual, executive-ready. No chatty intros.
     """
     
     response = client.models.generate_content(
-        model='gemini-3.5-flash',
-        contents=prompt
+        model='gemini-2.5-flash',
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            max_output_tokens=32768,
+            temperature=0.2,
+            thinking_config=types.ThinkingConfig(thinking_budget=0),
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True)
+        )
     )
     
+    if not response.candidates:
+        raise RuntimeError("Gemini returned no candidates.")
+        
+    candidate = response.candidates[0]
+    finish_reason = getattr(candidate.finish_reason, "name", str(candidate.finish_reason))
+    if finish_reason not in ("STOP", "FinishReason.STOP"):
+        raise RuntimeError(f"Generation cut short: {finish_reason}")
+        
     return response.text
 
 def send_email_report(markdown_content):
@@ -156,7 +181,7 @@ def send_email_report(markdown_content):
     print("\n🎨 Beautifying and dispatching report...")
     
     html_body = markdown.markdown(markdown_content, extensions=['extra', 'nl2br', 'tables'])
-    html_body = html_body.replace("<table>", "<div class=\"table-container\"><table>").replace("</table>", "</table></div>")
+    html_body = html_body.replace("<table>", '<div class="table-container"><table>').replace("</table>", "</table></div>")
     
     styled_html = f"""
     <html>
@@ -170,12 +195,11 @@ def send_email_report(markdown_content):
       ul {{ padding-left: 18px; }}
       li {{ margin-bottom: 8px; font-size: 14px; }}
       strong {{ color: #202124; }}
-      
       .table-container {{ width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; margin: 15px 0; border: 1px solid #e0e0e0; border-radius: 6px; }}
       table {{ width: 100%; border-collapse: collapse; font-size: 13px; text-align: left; background: #fff; }}
       th, td {{ padding: 10px 12px; border-bottom: 1px solid #eaeaea; }}
       th {{ background: #f1f3f4; color: #202124; font-weight: 600; white-space: nowrap; }}
-      
+      tr:last-child td {{ border-bottom: none; }}
       @media screen and (max-width: 600px) {{
         .wrapper {{ padding: 12px; }}
         body {{ padding: 0; background: #ffffff; }}
@@ -188,7 +212,7 @@ def send_email_report(markdown_content):
       <div class="wrapper">
         <h1>🌐 Daily VC & Startup Intelligence Brief</h1>
         {html_body}
-        <div class="footer">Automated Web Scout • Powered by Gemini 3.5 Flash</div>
+        <div class="footer">Automated Web Scout • Powered by Gemini 2.5 Flash</div>
       </div>
     </body>
     </html>
