@@ -129,14 +129,14 @@ def is_retryable_gemini_error(exception):
 
 @retry(
     retry=is_retryable_gemini_error,
-    wait=wait_exponential(multiplier=3, min=5, max=30),
-    stop=stop_after_attempt(3)
+    wait=wait_exponential(multiplier=5, min=10, max=60),
+    stop=stop_after_attempt(8)
 )
 def analyze_with_pro(combined_raw_news):
     if not combined_raw_news or len(combined_raw_news.strip()) < 50: 
         return None
         
-    print("\n🧠 Piping payload to Gemini 2.5 Flash...")
+    print("\n🧠 Piping payload to Gemini...")
     client = genai.Client(api_key=GEMINI_API_KEY_WEB)
     
     prompt = f"""
@@ -155,7 +155,7 @@ def analyze_with_pro(combined_raw_news):
     """
     
     response = client.models.generate_content(
-        model='gemini-2.0-flash',
+        model='gemini-3.8-flash',
         contents=prompt,
         config=types.GenerateContentConfig(
             max_output_tokens=32768,

@@ -292,8 +292,8 @@ def is_retryable_gemini_error(exception):
 
 @retry(
     retry=is_retryable_gemini_error,
-    wait=wait_exponential(multiplier=5, min=15, max=70),
-    stop=stop_after_attempt(4)
+    wait=wait_exponential(multiplier=5, min=10, max=60),
+    stop=stop_after_attempt(8)
 )
 def analyze_and_dispatch(raw_content):
     if not raw_content or len(raw_content.strip()) < 50:
@@ -317,7 +317,7 @@ def analyze_and_dispatch(raw_content):
     """
     
     response = client.models.generate_content(
-        model="gemini-2.0-flash",
+        model="gemini-3.8-flash",
         contents=prompt,
         config=types.GenerateContentConfig(
             max_output_tokens=32768,
