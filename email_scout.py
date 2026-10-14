@@ -302,7 +302,7 @@ def analyze_and_dispatch(raw_content):
         
     print("🧠 Piping intelligent payload to Gemini...", flush=True)
     
-   prompt = f"""
+    prompt = f"""
     You are an elite venture capital research analyst running an automated daily curation desk.
     
     Raw Consolidated Newsletters & Expanded Articles:
