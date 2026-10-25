@@ -393,3 +393,11 @@ def analyze_and_dispatch(raw_content):
     server.sendmail(EMAIL_ADDRESS, EMAIL_ADDRESS, msg.as_string())
     server.close()
     print("Success! Mobile-responsive HTML brief dispatched.", flush=True)
+
+
+if __name__ == "__main__":
+    if not EMAIL_ADDRESS or not EMAIL_PASSWORD or not GEMINI_API_KEY:
+        raise SystemExit("Missing EMAIL_ADDRESS, EMAIL_PASSWORD, or GEMINI_API_KEY.")
+
+    inbox_content = fetch_and_parse_inbox()
+    analyze_and_dispatch(inbox_content)
