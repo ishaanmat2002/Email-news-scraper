@@ -4,6 +4,7 @@ on:
   schedule:
     # Runs everyday at 4:23 PM UTC (9:53 PM IST)
     - cron: '23 16 * * *'
+  workflow_dispatch:
 jobs:
   run-scout:
     runs-on: ubuntu-22.04
