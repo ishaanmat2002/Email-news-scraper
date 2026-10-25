@@ -295,6 +295,19 @@ def is_retryable_gemini_error(exception):
     wait=wait_exponential(multiplier=5, min=10, max=60),
     stop=stop_after_attempt(8)
 )
+def generate_with_retry(model, prompt):
+    return client.models.generate_content(
+        model=model,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            max_output_tokens=32768,
+            temperature=0.2,
+            thinking_config=types.ThinkingConfig(thinking_budget=0),
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True)
+        )
+    )
+
+
 def analyze_and_dispatch(raw_content):
     if not raw_content or len(raw_content.strip()) < 50:
         print("No actionable newsletter insights to process.", flush=True)
@@ -316,16 +329,11 @@ def analyze_and_dispatch(raw_content):
     4. STYLE: Dense, factual, and strictly executive-ready. Avoid conversational preamble or meta-commentary.
     """
     
-    response = client.models.generate_content(
-        model="gemini-3.8-flash",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            max_output_tokens=32768,
-            temperature=0.2,
-            thinking_config=types.ThinkingConfig(thinking_budget=0),
-            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True)
-        )
-    )
+    try:
+        response = generate_with_retry("gemini-3.8-flash", prompt)
+    except ServerError:
+        print("⚠️ Gemini 3.8 Flash stayed unavailable; retrying with Gemini 3.6 Flash.", flush=True)
+        response = generate_with_retry("gemini-3.6-flash", prompt)
 
     if not response.candidates:
         raise RuntimeError("Gemini returned no candidates.")
