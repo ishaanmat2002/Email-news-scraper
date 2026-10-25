@@ -9,6 +9,8 @@ jobs:
   run-scout:
     runs-on: ubuntu-22.04
     timeout-minutes: 15  # Prevents hung runs from burning monthly runner minutes
+    permissions:
+      contents: write # Persist the inbox UID checkpoint after a successful run
 
     steps:
       - name: Checkout Code
@@ -32,3 +34,9 @@ jobs:
           EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python email_scout.py
+
+      - name: Commit Inbox Checkpoint
+        uses: stefanzweifel/git-auto-commit-action@v5
+        with:
+          commit_message: "🤖 Auto-update Email Scout inbox checkpoint"
+          branch: main
