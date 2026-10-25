@@ -329,11 +329,17 @@ def analyze_and_dispatch(raw_content):
     4. STYLE: Dense, factual, and strictly executive-ready. Avoid conversational preamble or meta-commentary.
     """
     
-    try:
-        response = generate_with_retry("gemini-3.8-flash", prompt)
-    except ServerError:
-        print("⚠️ Gemini 3.8 Flash stayed unavailable; retrying with Gemini 3.6 Flash.", flush=True)
-        response = generate_with_retry("gemini-3.6-flash", prompt)
+    response = None
+    fallback_models = ("gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite")
+    for index, model in enumerate(fallback_models):
+        try:
+            response = generate_with_retry(model, prompt)
+            break
+        except ServerError:
+            if index == len(fallback_models) - 1:
+                raise
+            next_model = fallback_models[index + 1]
+            print(f"⚠️ {model} stayed unavailable; trying {next_model}.", flush=True)
 
     if not response.candidates:
         raise RuntimeError("Gemini returned no candidates.")
