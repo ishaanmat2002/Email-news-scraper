@@ -6,6 +6,7 @@ from google.genai import types
 from google.genai.errors import ServerError, ClientError
 import os
 import time
+import tempfile
 import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -49,11 +50,12 @@ def get_last_scraped_headline(memory_file):
     return None
 
 def save_last_headline(memory_file, headline):
-    try:
-        with open(memory_file, "w", encoding="utf-8") as file:
-            file.write(headline.strip())
-    except Exception as e:
-        print(f"   Warning: Could not save memory file {memory_file}: {e}")
+    directory = os.path.dirname(os.path.abspath(memory_file))
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=directory, delete=False) as file:
+        file.write(headline.strip())
+        file.write("\n")
+        temporary_path = file.name
+    os.replace(temporary_path, memory_file)
 
 def scrape_rss_source(config):
     last_scraped_headline = get_last_scraped_headline(config["memory_file"])
@@ -76,7 +78,7 @@ def scrape_rss_source(config):
         
         if not items:
             print(f"   No items found in feed for {config['name']}.")
-            return ""
+            return "", None
             
         source_content = f"\n--- RAW DATA FROM: {config['name'].upper()} ---\n"
         articles_processed = 0
@@ -112,12 +114,9 @@ def scrape_rss_source(config):
         time.sleep(1)
         
     except Exception as e:
-        print(f"   Error fetching RSS for {config['name']}: {e}")
-
-    if first_headline_of_run:
-        save_last_headline(config["memory_file"], first_headline_of_run)
+        raise RuntimeError(f"Could not fetch RSS for {config['name']}: {e}") from e
         
-    return scraped_text
+    return scraped_text, first_headline_of_run
 
 def is_retryable_gemini_error(exception):
     if isinstance(exception, ServerError):
@@ -132,13 +131,25 @@ def is_retryable_gemini_error(exception):
     wait=wait_exponential(multiplier=5, min=10, max=60),
     stop=stop_after_attempt(8)
 )
+def generate_with_retry(client, model, prompt):
+    return client.models.generate_content(
+        model=model,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            max_output_tokens=32768,
+            temperature=0.2,
+            thinking_config=types.ThinkingConfig(thinking_budget=0),
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True)
+        )
+    )
+
+
 def analyze_with_pro(combined_raw_news):
-    if not combined_raw_news or len(combined_raw_news.strip()) < 50: 
+    if not combined_raw_news or len(combined_raw_news.strip()) < 50:
         return None
-        
+
     print("\n🧠 Piping payload to Gemini...")
     client = genai.Client(api_key=GEMINI_API_KEY_WEB)
-    
     prompt = f"""
     You are an elite venture capital analyst running an automated deal flow desk.
     
@@ -154,16 +165,16 @@ def analyze_with_pro(combined_raw_news):
     5. STYLE: Dense, factual, executive-ready. No chatty intros.
     """
     
-    response = client.models.generate_content(
-        model='gemini-3.8-flash',
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            max_output_tokens=32768,
-            temperature=0.2,
-            thinking_config=types.ThinkingConfig(thinking_budget=0),
-            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True)
-        )
-    )
+    fallback_models = ("gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite")
+    response = None
+    for index, model in enumerate(fallback_models):
+        try:
+            response = generate_with_retry(client, model, prompt)
+            break
+        except (ServerError, ClientError) as error:
+            if not is_retryable_gemini_error(error) or index == len(fallback_models) - 1:
+                raise
+            print(f"⚠️ {model} stayed unavailable; trying {fallback_models[index + 1]}.", flush=True)
     
     if not response.candidates:
         raise RuntimeError("Gemini returned no candidates.")
@@ -212,7 +223,7 @@ def send_email_report(markdown_content):
       <div class="wrapper">
         <h1>🌐 Daily VC & Startup Intelligence Brief</h1>
         {html_body}
-        <div class="footer">Automated Web Scout • Powered by Gemini 2.5 Flash</div>
+        <div class="footer">Automated Web Scout • Powered by Gemini</div>
       </div>
     </body>
     </html>
@@ -226,21 +237,26 @@ def send_email_report(markdown_content):
     msg.attach(MIMEText(styled_html, 'html'))
     
     try:
-        server = smtplib.SMTP("smtp.gmail.com", 587)
-        server.starttls()
-        server.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
-        server.sendmail(EMAIL_ADDRESS, EMAIL_ADDRESS, msg.as_string())
-        server.close()
+        with smtplib.SMTP("smtp.gmail.com", 587) as server:
+            server.starttls()
+            server.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
+            server.sendmail(EMAIL_ADDRESS, EMAIL_ADDRESS, msg.as_string())
         print("Success! Web digest sent to your inbox.")
     except Exception as e:
-        print(f"Failed to send email: {e}")
+        raise RuntimeError(f"Failed to send web digest email: {e}") from e
 
 if __name__ == "__main__":
     if not EMAIL_ADDRESS or not EMAIL_PASSWORD or not GEMINI_API_KEY_WEB:
         print("Missing environment variables. Check your GitHub Secrets.")
         exit(1)
         
-    master_payload = "".join([scrape_rss_source(c) for s, c in SOURCES.items()])
+    source_results = [scrape_rss_source(config) for config in SOURCES.values()]
+    master_payload = "".join(payload for payload, _ in source_results)
+    pending_headlines = [
+        (config["memory_file"], headline)
+        for config, (_, headline) in zip(SOURCES.values(), source_results)
+        if headline
+    ]
     
     if not master_payload.strip():
         print("No new content gathered from any feed. Exiting cleanly without error.")
@@ -252,3 +268,7 @@ if __name__ == "__main__":
         send_email_report(report)
     else:
         print("No actionable web news generated by Gemini in this cycle.")
+
+    # Advance feed checkpoints only after analysis and any required delivery succeeded.
+    for memory_file, headline in pending_headlines:
+        save_last_headline(memory_file, headline)
