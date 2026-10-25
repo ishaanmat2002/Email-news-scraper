@@ -9,6 +9,8 @@ import os
 import re
 import markdown
 import smtplib
+import json
+import tempfile
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from datetime import datetime, timedelta
@@ -18,6 +20,7 @@ from tenacity import retry, stop_after_attempt, wait_exponential
 EMAIL_ADDRESS = os.environ.get("EMAIL_ADDRESS")
 EMAIL_PASSWORD = os.environ.get("EMAIL_PASSWORD")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+STATE_FILE = ".email_scout_state.json"
 
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
@@ -245,39 +248,101 @@ def parse_email_content(msg):
 
     return None
 
-def fetch_and_parse_inbox():
-    print("📬 Connecting to IMAP using a rolling 24-hour window...", flush=True)
-    mail = imaplib.IMAP4_SSL("imap.gmail.com")
-    mail.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
-    mail.select("inbox")
-
-    since_date = (datetime.now() - timedelta(hours=24)).strftime("%d-%b-%Y")
-    search_query = f'(SINCE "{since_date}" NOT FROM "{EMAIL_ADDRESS}")'
-    
-    status, messages = mail.search(None, search_query)
-    if status != 'OK' or not messages[0]:
-        print(f"No emails found in the last 24 hours (since {since_date}).", flush=True)
-        mail.logout()
+def read_inbox_checkpoint():
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as state_file:
+            return json.load(state_file)
+    except FileNotFoundError:
         return None
 
-    msg_nums = messages[0].split()
-    print(f"Found {len(msg_nums)} email(s) in the last 24 hours. Processing...", flush=True)
 
-    consolidated_payload = ""
-    for num in msg_nums:
-        res, msg_data = mail.fetch(num, '(RFC822)')
-        if res != 'OK': 
-            continue
-        
-        for response_part in msg_data:
-            if isinstance(response_part, tuple):
-                msg = email.message_from_bytes(response_part[1])
-                processed_chunk = parse_email_content(msg)
-                if processed_chunk:
-                    consolidated_payload += processed_chunk
+def save_inbox_checkpoint(checkpoint):
+    directory = os.path.dirname(os.path.abspath(STATE_FILE))
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=directory, delete=False) as state_file:
+        json.dump(checkpoint, state_file)
+        state_file.write("\n")
+        temporary_path = state_file.name
+    os.replace(temporary_path, STATE_FILE)
 
-    mail.logout()
-    return consolidated_payload
+
+def fetch_and_parse_inbox():
+    print("📬 Connecting to IMAP and checking for new inbox messages...", flush=True)
+    mail = imaplib.IMAP4_SSL("imap.gmail.com")
+    try:
+        mail.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
+        status, _ = mail.select("inbox")
+        if status != "OK":
+            raise RuntimeError("Could not select the Gmail inbox.")
+
+        validity_response = mail.response("UIDVALIDITY")
+        validity_parts = validity_response[1] if validity_response else None
+        if not validity_parts:
+            raise RuntimeError("IMAP server did not provide UIDVALIDITY.")
+        uid_validity = validity_parts[0].decode("ascii") if isinstance(validity_parts[0], bytes) else str(validity_parts[0])
+
+        status, all_uids = mail.uid("search", None, "ALL")
+        if status != "OK":
+            raise RuntimeError("Could not list inbox message UIDs.")
+        existing_uids = [int(uid) for uid in all_uids[0].split()]
+        highest_uid = max(existing_uids, default=0)
+        checkpoint = read_inbox_checkpoint()
+
+        if checkpoint and checkpoint.get("uid_validity") == uid_validity:
+            previous_uid = int(checkpoint.get("last_uid", 0))
+            checkpoint_uid = max(previous_uid, highest_uid)
+            if highest_uid <= previous_uid:
+                new_uids = []
+            else:
+                status, results = mail.uid("search", None, f"UID {previous_uid + 1}:{highest_uid}")
+                if status != "OK":
+                    raise RuntimeError("Could not search for new inbox messages.")
+                new_uids = [int(uid) for uid in results[0].split()]
+        else:
+            checkpoint_uid = highest_uid
+            # A missing/reset checkpoint gets one bounded recovery scan.
+            since_date = (datetime.now() - timedelta(hours=24)).strftime("%d-%b-%Y")
+            status, results = mail.uid("search", None, f'SINCE "{since_date}"')
+            if status != "OK":
+                raise RuntimeError("Could not perform the initial inbox scan.")
+            new_uids = [int(uid) for uid in results[0].split()]
+            print("No matching inbox checkpoint; using a one-time 24-hour recovery scan.", flush=True)
+
+        print(f"Found {len(new_uids)} new inbox message(s). Processing...", flush=True)
+        consolidated_payload = ""
+        for uid in new_uids:
+            res, msg_data = mail.uid("fetch", str(uid), "(RFC822)")
+            if res != "OK":
+                raise RuntimeError(f"Could not fetch inbox message UID {uid}.")
+
+            for response_part in msg_data:
+                if isinstance(response_part, tuple):
+                    msg = email.message_from_bytes(response_part[1])
+                    if EMAIL_ADDRESS.lower() in msg.get("From", "").lower():
+                        continue
+                    processed_chunk = parse_email_content(msg)
+                    if processed_chunk:
+                        consolidated_payload += processed_chunk
+
+        return consolidated_payload, {"uid_validity": uid_validity, "last_uid": checkpoint_uid}, len(new_uids)
+    finally:
+        try:
+            mail.logout()
+        except Exception:
+            pass
+
+
+def send_status_email(message, scanned_count):
+    msg = MIMEMultipart("alternative")
+    msg["From"] = EMAIL_ADDRESS
+    msg["To"] = EMAIL_ADDRESS
+    msg["Subject"] = "📬 Email Scout: no actionable newsletter insights today"
+    body = f"Email Scout completed its inbox scan.\n\n{message}\nMessages checked: {scanned_count}."
+    msg.attach(MIMEText(body, "plain"))
+    with smtplib.SMTP("smtp.gmail.com", 587) as server:
+        server.starttls()
+        server.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
+        server.sendmail(EMAIL_ADDRESS, EMAIL_ADDRESS, msg.as_string())
+    print("📬 Email Scout status email dispatched.", flush=True)
 
 def is_retryable_gemini_error(exception):
     """
@@ -308,9 +373,11 @@ def generate_with_retry(model, prompt):
     )
 
 
-def analyze_and_dispatch(raw_content):
+def analyze_and_dispatch(raw_content, scanned_count):
     if not raw_content or len(raw_content.strip()) < 50:
-        print("No actionable newsletter insights to process.", flush=True)
+        message = "No new newsletter content matched the scout's filters." if scanned_count else "No new inbox messages were found."
+        print(message, flush=True)
+        send_status_email(message, scanned_count)
         return
         
     print("🧠 Piping intelligent payload to Gemini...", flush=True)
@@ -388,7 +455,7 @@ def analyze_and_dispatch(raw_content):
       <div class="wrapper">
         <h1>🚀 Executive VC Intelligence</h1>
         {html_body}
-        <div class="footer">Automated Virtual VC Pipeline • Powered by Gemini 2.5 Flash</div>
+        <div class="footer">Automated Virtual VC Pipeline • Powered by Gemini</div>
       </div>
     </body>
     </html>
@@ -401,11 +468,10 @@ def analyze_and_dispatch(raw_content):
     msg.attach(MIMEText(markdown_report, 'plain'))
     msg.attach(MIMEText(styled_html, 'html'))
     
-    server = smtplib.SMTP("smtp.gmail.com", 587)
-    server.starttls()
-    server.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
-    server.sendmail(EMAIL_ADDRESS, EMAIL_ADDRESS, msg.as_string())
-    server.close()
+    with smtplib.SMTP("smtp.gmail.com", 587) as server:
+        server.starttls()
+        server.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
+        server.sendmail(EMAIL_ADDRESS, EMAIL_ADDRESS, msg.as_string())
     print("Success! Mobile-responsive HTML brief dispatched.", flush=True)
 
 
@@ -413,5 +479,6 @@ if __name__ == "__main__":
     if not EMAIL_ADDRESS or not EMAIL_PASSWORD or not GEMINI_API_KEY:
         raise SystemExit("Missing EMAIL_ADDRESS, EMAIL_PASSWORD, or GEMINI_API_KEY.")
 
-    inbox_content = fetch_and_parse_inbox()
-    analyze_and_dispatch(inbox_content)
+    inbox_content, checkpoint, scanned_count = fetch_and_parse_inbox()
+    analyze_and_dispatch(inbox_content, scanned_count)
+    save_inbox_checkpoint(checkpoint)
