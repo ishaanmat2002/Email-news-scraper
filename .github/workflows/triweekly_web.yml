@@ -2,8 +2,8 @@ name: Run Web Scraper
 
 on:
   schedule:
-    # Runs everyday at 5:05 PM UTC (9:35 PM IST)
-    - cron: '5 17 * * *'
+    # Runs daily at 4:05 PM UTC (9:35 PM IST)
+    - cron: '5 16 * * *'
   workflow_dispatch:
 
 jobs:
