@@ -1,1 +1,1 @@
-PuppyGraph raises $10M so AI agents can query 3,000 tables without a graph database
+YC-backed Luminal raises $25M from Standard Capital to loosen Nvidia’s grip on AI inference
