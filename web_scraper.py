@@ -1,16 +1,13 @@
 import requests
 import markdown
 from bs4 import BeautifulSoup
-from google import genai
-from google.genai import types
-from google.genai.errors import ServerError, ClientError
 import os
 import time
 import tempfile
 import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from tenacity import retry, stop_after_attempt, wait_exponential
+from gemini_utils import generate_report
 
 EMAIL_ADDRESS = os.environ.get("EMAIL_ADDRESS")
 EMAIL_PASSWORD = os.environ.get("EMAIL_PASSWORD")
@@ -118,38 +115,11 @@ def scrape_rss_source(config):
         
     return scraped_text, first_headline_of_run
 
-def is_retryable_gemini_error(exception):
-    if isinstance(exception, ServerError):
-        return True
-    if isinstance(exception, ClientError) and exception.code == 429:
-        print("⏳ Quota rate limit (429) hit. Backing off...", flush=True)
-        return True
-    return False
-
-@retry(
-    retry=is_retryable_gemini_error,
-    wait=wait_exponential(multiplier=5, min=10, max=60),
-    stop=stop_after_attempt(8)
-)
-def generate_with_retry(client, model, prompt):
-    return client.models.generate_content(
-        model=model,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            max_output_tokens=32768,
-            temperature=0.2,
-            thinking_config=types.ThinkingConfig(thinking_budget=0),
-            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True)
-        )
-    )
-
-
 def analyze_with_pro(combined_raw_news):
     if not combined_raw_news or len(combined_raw_news.strip()) < 50:
         return None
 
     print("\n🧠 Piping payload to Gemini...")
-    client = genai.Client(api_key=GEMINI_API_KEY_WEB)
     prompt = f"""
     You are an elite venture capital analyst running an automated deal flow desk.
     
@@ -165,26 +135,7 @@ def analyze_with_pro(combined_raw_news):
     5. STYLE: Dense, factual, executive-ready. No chatty intros.
     """
     
-    fallback_models = ("gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite")
-    response = None
-    for index, model in enumerate(fallback_models):
-        try:
-            response = generate_with_retry(client, model, prompt)
-            break
-        except (ServerError, ClientError) as error:
-            if not is_retryable_gemini_error(error) or index == len(fallback_models) - 1:
-                raise
-            print(f"⚠️ {model} stayed unavailable; trying {fallback_models[index + 1]}.", flush=True)
-    
-    if not response.candidates:
-        raise RuntimeError("Gemini returned no candidates.")
-        
-    candidate = response.candidates[0]
-    finish_reason = getattr(candidate.finish_reason, "name", str(candidate.finish_reason))
-    if finish_reason not in ("STOP", "FinishReason.STOP"):
-        raise RuntimeError(f"Generation cut short: {finish_reason}")
-        
-    return response.text
+    return generate_report(GEMINI_API_KEY_WEB, prompt)
 
 def send_email_report(markdown_content):
     if not markdown_content: 

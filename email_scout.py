@@ -2,9 +2,6 @@ import imaplib
 import email
 from email.header import decode_header
 from bs4 import BeautifulSoup
-from google import genai
-from google.genai import types
-from google.genai.errors import ServerError, ClientError
 import os
 import re
 import markdown
@@ -15,14 +12,12 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from datetime import datetime, timedelta
 from playwright.sync_api import sync_playwright
-from tenacity import retry, stop_after_attempt, wait_exponential
+from gemini_utils import generate_report
 
 EMAIL_ADDRESS = os.environ.get("EMAIL_ADDRESS")
 EMAIL_PASSWORD = os.environ.get("EMAIL_PASSWORD")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 STATE_FILE = ".email_scout_state.json"
-
-client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 def safe_decode_header(header_value):
     if not header_value:
@@ -344,35 +339,6 @@ def send_status_email(message, scanned_count):
         server.sendmail(EMAIL_ADDRESS, EMAIL_ADDRESS, msg.as_string())
     print("📬 Email Scout status email dispatched.", flush=True)
 
-def is_retryable_gemini_error(exception):
-    """
-    Retries both 5xx ServerErrors and 429 ClientErrors (Rate Limits).
-    """
-    if isinstance(exception, ServerError):
-        return True
-    if isinstance(exception, ClientError) and exception.code == 429:
-        print("⏳ Quota rate limit (429) hit. Pausing for backoff...", flush=True)
-        return True
-    return False
-
-@retry(
-    retry=is_retryable_gemini_error,
-    wait=wait_exponential(multiplier=5, min=10, max=60),
-    stop=stop_after_attempt(8)
-)
-def generate_with_retry(model, prompt):
-    return client.models.generate_content(
-        model=model,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            max_output_tokens=32768,
-            temperature=0.2,
-            thinking_config=types.ThinkingConfig(thinking_budget=0),
-            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True)
-        )
-    )
-
-
 def analyze_and_dispatch(raw_content, scanned_count):
     if not raw_content or len(raw_content.strip()) < 50:
         message = "No new newsletter content matched the scout's filters." if scanned_count else "No new inbox messages were found."
@@ -396,31 +362,7 @@ def analyze_and_dispatch(raw_content, scanned_count):
     4. STYLE: Dense, factual, and strictly executive-ready. Avoid conversational preamble or meta-commentary.
     """
     
-    response = None
-    fallback_models = ("gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite")
-    for index, model in enumerate(fallback_models):
-        try:
-            response = generate_with_retry(model, prompt)
-            break
-        except ServerError:
-            if index == len(fallback_models) - 1:
-                raise
-            next_model = fallback_models[index + 1]
-            print(f"⚠️ {model} stayed unavailable; trying {next_model}.", flush=True)
-
-    if not response.candidates:
-        raise RuntimeError("Gemini returned no candidates.")
-
-    candidate = response.candidates[0]
-    finish_reason = getattr(candidate.finish_reason, "name", str(candidate.finish_reason))
-
-    # Halt execution if generation cut off prematurely
-    if finish_reason not in ("STOP", "FinishReason.STOP"):
-        raise RuntimeError(
-            f"Generation failed to finish cleanly. Reason: {finish_reason}"
-        )
-
-    markdown_report = candidate.content.parts[0].text
+    markdown_report = generate_report(GEMINI_API_KEY, prompt)
     
     # Convert Markdown to HTML and wrap tables in mobile-responsive containers
     html_body = markdown.markdown(markdown_report, extensions=['extra', 'nl2br', 'tables'])
