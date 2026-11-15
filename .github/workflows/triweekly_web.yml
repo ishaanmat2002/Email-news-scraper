@@ -9,6 +9,7 @@ on:
 jobs:
   run-scraper:
     runs-on: ubuntu-22.04
+    timeout-minutes: 15  # Prevents hung runs from burning monthly runner minutes
     permissions:
       contents: write # Required for auto-committing memory state text files back to repo
     steps:
