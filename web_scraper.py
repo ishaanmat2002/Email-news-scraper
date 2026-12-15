@@ -5,6 +5,8 @@ import os
 import time
 import tempfile
 import smtplib
+from datetime import datetime
+from email.utils import parsedate_to_datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from gemini_utils import generate_report
@@ -17,6 +19,11 @@ GEMINI_API_KEY_WEB = os.environ.get("GEMINI_API_KEY_WEB")
 SOURCES = {
     "tech_funding_news": {
         "url": "https://techfundingnews.com/feed/",
+        # The site sits behind a Cloudflare bot check; Google News indexes the same stories.
+        "fallback_urls": [
+            "https://news.google.com/rss/search?q=site:techfundingnews.com+when:7d&hl=en-US&gl=US&ceid=US:en",
+        ],
+        "title_suffix": " - Tech Funding News",
         "memory_file": "last_headline_tfn.txt",
         "name": "Tech Funding News"
     },
@@ -54,25 +61,53 @@ def save_last_headline(memory_file, headline):
         temporary_path = file.name
     os.replace(temporary_path, memory_file)
 
+FEED_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+    'Accept': 'application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8'
+}
+
+
+def fetch_feed_items(config):
+    """Try the primary feed, then each fallback; return the items of the first that works."""
+    errors = []
+    for url in [config["url"], *config.get("fallback_urls", [])]:
+        try:
+            response = requests.get(url, headers=FEED_HEADERS, timeout=20)
+            response.raise_for_status()
+            items = BeautifulSoup(response.content, 'xml').find_all(['item', 'entry'])
+            if url != config["url"]:
+                print(f"   ↪️ Primary feed unavailable; using fallback ({len(items)} items).")
+            return items
+        except Exception as e:
+            errors.append(f"{url}: {e}")
+            print(f"   ⚠️ {url} failed: {e}")
+    raise RuntimeError("; ".join(errors))
+
+
+def item_sort_key(item):
+    """Newest first, so the 'stop at last seen headline' checkpoint works for any feed order."""
+    stamp = item.find(['pubDate', 'published', 'updated'])
+    try:
+        return parsedate_to_datetime(stamp.get_text(strip=True)).timestamp()
+    except Exception:
+        try:
+            return datetime.fromisoformat(stamp.get_text(strip=True).replace("Z", "+00:00")).timestamp()
+        except Exception:
+            return 0
+
+
 def scrape_rss_source(config):
     last_scraped_headline = get_last_scraped_headline(config["memory_file"])
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-        'Accept': 'application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8'
-    }
-    
+    suffix = config.get("title_suffix", "")
+
     scraped_text = ""
     first_headline_of_run = None
-    
+
     print(f"\n🚀 Scouting RSS feed for {config['name']}...")
-    
+
     try:
-        response = requests.get(config["url"], headers=headers, timeout=20)
-        response.raise_for_status()
-        
-        soup = BeautifulSoup(response.content, 'xml')
-        items = soup.find_all(['item', 'entry'])
-        
+        items = sorted(fetch_feed_items(config), key=item_sort_key, reverse=True)
+
         if not items:
             print(f"   No items found in feed for {config['name']}.")
             return "", None
@@ -91,7 +126,9 @@ def scrape_rss_source(config):
                 continue
             
             headline_text = title_elem.get_text(strip=True)
-            
+            if suffix and headline_text.endswith(suffix):
+                headline_text = headline_text[:-len(suffix)].strip()
+
             if last_scraped_headline and headline_text == last_scraped_headline:
                 print(f"   🛑 Hit previously processed headline: '{headline_text}'. Stopping {config['name']}.")
                 break
@@ -101,6 +138,8 @@ def scrape_rss_source(config):
             
             body_raw = desc_elem.get_text() if desc_elem else ""
             body_text = BeautifulSoup(body_raw, 'html.parser').get_text(separator=' ', strip=True)
+            if body_text.startswith(headline_text):
+                body_text = ""  # Aggregator feeds just repeat the headline here
             
             source_content += f"\n[ENTRY START]\nTitle: {headline_text}\nSummary: {body_text}\n[ENTRY END]\n"
             articles_processed += 1
@@ -201,21 +240,37 @@ if __name__ == "__main__":
         print("Missing environment variables. Check your GitHub Secrets.")
         exit(1)
         
-    source_results = [scrape_rss_source(config) for config in SOURCES.values()]
-    master_payload = "".join(payload for payload, _ in source_results)
+    # One blocked or broken feed must not cancel the whole digest.
+    source_results = []
+    failed_sources = []
+    for config in SOURCES.values():
+        try:
+            payload, headline = scrape_rss_source(config)
+            source_results.append((config, payload, headline))
+        except RuntimeError as error:
+            print(f"   ⚠️ Skipping {config['name']}: {error}", flush=True)
+            failed_sources.append(config["name"])
+
+    if len(failed_sources) == len(SOURCES):
+        raise SystemExit("Every RSS feed failed; nothing to report.")
+
+    master_payload = "".join(payload for _, payload, _ in source_results)
     pending_headlines = [
         (config["memory_file"], headline)
-        for config, (_, headline) in zip(SOURCES.values(), source_results)
+        for config, _, headline in source_results
         if headline
     ]
-    
+
     if not master_payload.strip():
         print("No new content gathered from any feed. Exiting cleanly without error.")
         exit(0)
-        
+
     report = analyze_with_pro(master_payload)
-    
+
     if report:
+        if failed_sources:
+            report += ("\n\n---\n*Feeds skipped this run (could not be fetched): "
+                       + ", ".join(failed_sources) + ".*\n")
         send_email_report(report)
     else:
         print("No actionable web news generated by Gemini in this cycle.")
