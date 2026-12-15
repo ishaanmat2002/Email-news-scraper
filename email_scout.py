@@ -26,7 +26,25 @@ KNOWN_NEWSLETTERS = {
     "economic times": "Economic Times",
     "dealroom": "Dealroom",
     "thevccorner": "The VC Corner",
+    "thearcweb.com": "The Arc",
+    "the-ken.com": "The Ken",
+    "ettech.com": "ETtech",
+    "vccircle.co": "VCCircle",
+    "mctechnewsletter@moneycontrol.com": "MC Tech 3",
+    "z47.com": "Z47",
+    "thedailybriefing": "The Daily Brief by Zerodha",
+    "subtextbyzerodha": "Subtext by Zerodha",
+    "inc42": "Inc42",
+    "yourstory": "YourStory",
 }
+
+# Transactional senders to skip, matched on the sender's address (not the display name),
+# so e.g. "The Daily Brief by Zerodha" on Substack is not mistaken for a broker statement.
+IGNORED_SENDER_DOMAINS = (
+    "linkedin.com", "deloitte.com", "accenture.com", "oliverwyman.com", "meraki",
+    "hdfcbank", "icicibank", "sbi.co.in", "onlinesbi", "axisbank", "zerodha.com", "zerodha.net",
+    "cred.club", "github.com", "googlealerts-noreply@google.com",
+)
 
 EMAIL_ADDRESS = os.environ.get("EMAIL_ADDRESS")
 EMAIL_PASSWORD = os.environ.get("EMAIL_PASSWORD")
@@ -113,16 +131,15 @@ def is_dynamic_newsletter(msg, subject, body_text):
 def parse_email_content(msg):
     subject = safe_decode_header(msg["Subject"])
     sender = msg.get("From", "").lower()
-    
-    ignored_senders = [
-        "linkedin", "deloitte", "accenture", "oliver wyman", "meraki", 
-        "hdfc", "icici", "sbi", "axis", "zerodha", "cred", "github", "google alerts"
-    ]
+    sender_address = parseaddr(msg.get("From", ""))[1].lower()
+    known_name = next((label for key, label in KNOWN_NEWSLETTERS.items() if key in sender), None)
+
     ignored_keywords = [
-        "upi txn", "statement", "job search", "is hiring", "resignation", 
+        "upi txn", "statement", "job search", "is hiring", "resignation",
         "registration approved", "invitation", "your posts got"
     ]
-    if any(s in sender for s in ignored_senders) or any(k in subject.lower() for k in ignored_keywords):
+    if not known_name and (any(d in sender_address for d in IGNORED_SENDER_DOMAINS)
+                           or any(k in subject.lower() for k in ignored_keywords)):
         return None
 
     html_content = ""
@@ -156,7 +173,7 @@ def parse_email_content(msg):
 
     full_body_text = soup.get_text(separator=' ', strip=True)
 
-    name = next((label for key, label in KNOWN_NEWSLETTERS.items() if key in sender), None)
+    name = known_name
     if name:
         print(f"🎯 Matched {name}: {subject}", flush=True)
     elif is_dynamic_newsletter(msg, subject, full_body_text):
