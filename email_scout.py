@@ -10,9 +10,23 @@ import json
 import tempfile
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+import argparse
 from datetime import datetime, timedelta
-from playwright.sync_api import sync_playwright
+from email.utils import parseaddr
 from gemini_utils import generate_report
+from story_enricher import enrich_newsletters, extract_story_links, render_payload
+
+# Newsletters that are always relevant, whatever their keyword score.
+KNOWN_NEWSLETTERS = {
+    "marketing monk": "Marketing Monk",
+    "nalin mehta": "Moneycontrol",
+    "mailer.moneycontrol.com": "Moneycontrol",
+    "entrackr": "Entrackr",
+    "et ai": "ET AI",
+    "economic times": "Economic Times",
+    "dealroom": "Dealroom",
+    "thevccorner": "The VC Corner",
+}
 
 EMAIL_ADDRESS = os.environ.get("EMAIL_ADDRESS")
 EMAIL_PASSWORD = os.environ.get("EMAIL_PASSWORD")
@@ -36,71 +50,6 @@ def safe_decode_header(header_value):
         else:
             final_str += str(text)
     return final_str
-
-def browse_and_extract_article(url):
-    """
-    Surgically visits external links with asset blocking to guarantee
-    sub-2-second extractions and prevent runner timeouts.
-    """
-    ignored_domains = [
-        "facebook.com", "twitter.com", "linkedin.com", "instagram.com", 
-        "youtube.com", "t.co", "unsub", "mailto:", "tel:", "awstrack.me"
-    ]
-    if not url or not url.startswith("http") or any(d in url.lower() for d in ignored_domains):
-        return ""
-    
-    clean_url = url.rstrip('/')
-    if clean_url in ["https://entrackr.com", "https://www.moneycontrol.com", "https://moneycontrol.com", "https://www.entrackr.com"]:
-        return ""
-
-    print(f"   🌐 Navigating to article: {url}", flush=True)
-    article_text = ""
-    
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            context = browser.new_context(
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-            )
-            page = context.new_page()
-            
-            # Block images, fonts, styles to optimize speed
-            page.route("**/*", lambda route: (
-                route.abort() if route.request.resource_type in ["image", "font", "media", "stylesheet"] 
-                else route.continue_()
-            ))
-            
-            page.goto(url, timeout=12000, wait_until="domcontentloaded")
-            
-            # Dismiss overlay modals
-            try:
-                skip_selectors = ["button:has-text('Skip')", "div.skip-ad", ".ad-close", "#dismiss-button", "span.close"]
-                for selector in skip_selectors:
-                    loc = page.locator(selector)
-                    if loc.first.is_visible(timeout=800):
-                        loc.first.click()
-                        break
-            except Exception:
-                pass 
-                
-            # Expand read-more accordions
-            try:
-                read_more_selectors = ["text=Read More", "text=READ MORE", ".read-more-btn", "a:has-text('Full Story')"]
-                for selector in read_more_selectors:
-                    loc = page.locator(selector)
-                    if loc.first.is_visible(timeout=800):
-                        loc.first.click()
-                        page.wait_for_timeout(500) 
-                        break
-            except Exception:
-                pass 
-                
-            article_text = page.locator("body").inner_text()
-            browser.close()
-    except Exception as e:
-        print(f"   ⚠️ Navigation skipped or timed out: {e}", flush=True)
-        
-    return article_text
 
 def is_dynamic_newsletter(msg, subject, body_text):
     """
@@ -204,44 +153,25 @@ def parse_email_content(msg):
     soup = BeautifulSoup(html_content if html_content else raw_text, 'html.parser')
     for tag in soup(["script", "style", "nav", "footer", "aside"]):
         tag.decompose()
-        
+
     full_body_text = soup.get_text(separator=' ', strip=True)
 
-    if "marketing monk" in sender and ("lead story" in full_body_text.lower() or "breaking news" in full_body_text.lower()):
-        print(f"🎯 Matched Marketing Monk: {subject}", flush=True)
-        return f"\n\n--- MARKETING MONK ({subject}) ---\n{full_body_text[:4000]}\n"
-
-    elif "nalin mehta" in sender or "mailer.moneycontrol.com" in sender:
-        print(f"🎯 Matched Moneycontrol digest: {subject}", flush=True)
-        extracted_text = ""
-        for a in soup.find_all('a', href=True):
-            if "moneycontrol.com" in a['href'] and "article" in a['href']:
-                content = browse_and_extract_article(a['href'])
-                if len(content) > 300:
-                    extracted_text += f"\n[MONEYCONTROL ARTICLE CONTENT]\n{content[:3000]}\n"
-                    break
-        return f"\n\n--- MONEYCONTROL ({subject}) ---\nEssay Body:\n{full_body_text[:2000]}\n{extracted_text}\n"
-
-    elif "entrackr" in sender:
-        print(f"🎯 Matched Entrackr: {subject}", flush=True)
-        extracted_text = ""
-        for a in soup.find_all('a', href=True):
-            if "entrackr.com" in a['href'] and len(a['href']) > 30 and not a['href'].endswith("entrackr.com/"):
-                content = browse_and_extract_article(a['href'])
-                if len(content) > 300:
-                    extracted_text += f"\n[ENTRACKR ARTICLE CONTENT]\n{content[:3000]}\n"
-                    break
-        return f"\n\n--- ENTRACKR ({subject}) ---\n{full_body_text[:1500]}\n{extracted_text}\n"
-
-    elif "et ai" in sender or "economic times" in sender:
-        print(f"🎯 Matched ET AI: {subject}", flush=True)
-        return f"\n\n--- ET AI ({subject}) ---\n{full_body_text[:4000]}\n"
-
+    name = next((label for key, label in KNOWN_NEWSLETTERS.items() if key in sender), None)
+    if name:
+        print(f"🎯 Matched {name}: {subject}", flush=True)
     elif is_dynamic_newsletter(msg, subject, full_body_text):
-        print(f"🌐 Captured dynamic newsletter: {subject} ({sender})", flush=True)
-        return f"\n\n--- DYNAMIC SOURCE: {subject} ---\n{full_body_text[:4000]}\n"
+        display_name, address = parseaddr(msg.get("From", ""))
+        name = safe_decode_header(display_name) or address
+        print(f"🌐 Detected newsletter: {name} — {subject}", flush=True)
+    else:
+        return None
 
-    return None
+    # Story links to follow; the List-Unsubscribe URLs are excluded explicitly.
+    unsubscribe_urls = re.findall(r"<(https?://[^>]+)>", msg.get("List-Unsubscribe", "") or "")
+    stories = [{"headline": text, "url": href}
+               for text, href in extract_story_links(soup, unsubscribe_urls)]
+    print(f"   ↳ {len(stories)} story link(s) to follow", flush=True)
+    return {"name": name, "subject": subject, "body": full_body_text, "stories": stories}
 
 def read_inbox_checkpoint():
     try:
@@ -260,7 +190,7 @@ def save_inbox_checkpoint(checkpoint):
     os.replace(temporary_path, STATE_FILE)
 
 
-def fetch_and_parse_inbox():
+def fetch_and_parse_inbox(since_hours=None):
     print("📬 Connecting to IMAP and checking for new inbox messages...", flush=True)
     mail = imaplib.IMAP4_SSL("imap.gmail.com")
     try:
@@ -282,6 +212,8 @@ def fetch_and_parse_inbox():
         highest_uid = max(existing_uids, default=0)
         checkpoint = read_inbox_checkpoint()
 
+        if since_hours:
+            checkpoint = None  # test mode: scan a fixed window instead of the checkpoint
         if checkpoint and checkpoint.get("uid_validity") == uid_validity:
             previous_uid = int(checkpoint.get("last_uid", 0))
             checkpoint_uid = max(previous_uid, highest_uid)
@@ -295,7 +227,7 @@ def fetch_and_parse_inbox():
         else:
             checkpoint_uid = highest_uid
             # A missing/reset checkpoint gets one bounded recovery scan.
-            since_date = (datetime.now() - timedelta(hours=24)).strftime("%d-%b-%Y")
+            since_date = (datetime.now() - timedelta(hours=since_hours or 24)).strftime("%d-%b-%Y")
             status, results = mail.uid("search", None, f'SINCE "{since_date}"')
             if status != "OK":
                 raise RuntimeError("Could not perform the initial inbox scan.")
@@ -303,7 +235,7 @@ def fetch_and_parse_inbox():
             print("No matching inbox checkpoint; using a one-time 24-hour recovery scan.", flush=True)
 
         print(f"Found {len(new_uids)} new inbox message(s). Processing...", flush=True)
-        consolidated_payload = ""
+        newsletters = []
         for uid in new_uids:
             res, msg_data = mail.uid("fetch", str(uid), "(RFC822)")
             if res != "OK":
@@ -314,11 +246,11 @@ def fetch_and_parse_inbox():
                     msg = email.message_from_bytes(response_part[1])
                     if EMAIL_ADDRESS.lower() in msg.get("From", "").lower():
                         continue
-                    processed_chunk = parse_email_content(msg)
-                    if processed_chunk:
-                        consolidated_payload += processed_chunk
+                    newsletter = parse_email_content(msg)
+                    if newsletter:
+                        newsletters.append(newsletter)
 
-        return consolidated_payload, {"uid_validity": uid_validity, "last_uid": checkpoint_uid}, len(new_uids)
+        return newsletters, {"uid_validity": uid_validity, "last_uid": checkpoint_uid}, len(new_uids)
     finally:
         try:
             mail.logout()
@@ -339,29 +271,48 @@ def send_status_email(message, scanned_count):
         server.sendmail(EMAIL_ADDRESS, EMAIL_ADDRESS, msg.as_string())
     print("📬 Email Scout status email dispatched.", flush=True)
 
-def analyze_and_dispatch(raw_content, scanned_count):
-    if not raw_content or len(raw_content.strip()) < 50:
-        message = "No new newsletter content matched the scout's filters." if scanned_count else "No new inbox messages were found."
-        print(message, flush=True)
-        send_status_email(message, scanned_count)
-        return
-        
-    print("🧠 Piping intelligent payload to Gemini...", flush=True)
-    
-    prompt = f"""
+def build_prompt(raw_content):
+    return f"""
     You are an elite venture capital research analyst running an automated daily curation desk.
-    
-    Raw Consolidated Newsletters & Expanded Articles:
+
+    Source material: each NEWSLETTER block is the newsletter's own text. Each [STORY] under it is
+    a story the newsletter linked to, with the SOURCE URL and, where it could be retrieved, the FULL
+    TEXT of the article (from the link itself or from other outlets' coverage). A "Web search
+    findings" block, if present, holds web-verified details for stories whose articles could not be
+    opened. Prefer the full article text and web findings over the newsletter's short blurbs.
+
     {raw_content}
-    
+
     Execution Protocol:
     1. EXHAUSTIVE EXTRACTION: Extract EVERY startup funding round, venture capital deal, acquisition, and significant tech/macro shift mentioned in the source material. Do not truncate, omit, or limit to a "top" list.
-    2. MASTER DEALS TABLE: Place all funding rounds and deals into a comprehensive Markdown table:
-       | Company | Sector / Focus | Amount / Valuation | Lead Investors / Backers | Strategic Highlight |
-    3. THEMATIC SECTIONS: For any macro trends, regulatory changes, or AI developments that do not fit the funding table, document them in brief, high-density bullet points under clear category headers (e.g., ## AI & Deep Tech, ## Policy & Macro).
-    4. STYLE: Dense, factual, and strictly executive-ready. Avoid conversational preamble or meta-commentary.
+    2. COMPLETE PICTURE: For each item, fill in the specifics the full articles give: exact amount and round, valuation, lead and participating investors, what the company does, revenue or traction figures, and why it matters. Never invent a figure; leave a cell as "—" if no source states it.
+    3. MASTER DEALS TABLE: Place all funding rounds and deals into a comprehensive Markdown table:
+       | Company | Sector / Focus | Amount / Valuation | Lead Investors / Backers | Strategic Highlight | Source |
+       The Source cell is a Markdown link [outlet](SOURCE URL) to the story.
+    4. THEMATIC SECTIONS: For macro trends, regulatory changes, or AI developments that do not fit the table, write dense bullet points under clear headers (e.g., ## AI & Deep Tech, ## Policy & Macro), each ending with a [source](URL) link where one exists.
+    5. STYLE: Dense, factual, and strictly executive-ready. Avoid conversational preamble or meta-commentary.
     """
-    
+
+
+def analyze_and_dispatch(newsletters, scanned_count, dry_run=False):
+    if not newsletters:
+        message = "No new newsletter content matched the scout's filters." if scanned_count else "No new inbox messages were found."
+        print(message, flush=True)
+        if not dry_run:
+            send_status_email(message, scanned_count)
+        return
+
+    print(f"🔍 Following the stories in {len(newsletters)} newsletter(s)...", flush=True)
+    enrich_newsletters(newsletters, GEMINI_API_KEY)
+    raw_content = render_payload(newsletters)
+    prompt = build_prompt(raw_content)
+    if dry_run:
+        with open("dry_run_payload.txt", "w", encoding="utf-8") as out:
+            out.write(prompt)
+        print(f"🧪 Dry run: wrote the {len(prompt):,}-char prompt to dry_run_payload.txt; no Gemini call, no email.", flush=True)
+        return
+
+    print("🧠 Piping intelligent payload to Gemini...", flush=True)
     markdown_report = generate_report(GEMINI_API_KEY, prompt)
     
     # Convert Markdown to HTML and wrap tables in mobile-responsive containers
@@ -418,9 +369,29 @@ def analyze_and_dispatch(raw_content, scanned_count):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Email Scout")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Build the enriched prompt only: no Gemini report, no email, no checkpoint update.")
+    parser.add_argument("--since-hours", type=int,
+                        help="Scan this many hours of inbox instead of resuming from the checkpoint.")
+    parser.add_argument("--eml", nargs="+",
+                        help="Test on saved .eml files instead of the inbox (implies --dry-run).")
+    args = parser.parse_args()
+
+    if args.eml:
+        letters = []
+        for path in args.eml:
+            with open(path, "rb") as handle:
+                parsed = parse_email_content(email.message_from_bytes(handle.read()))
+            if parsed:
+                letters.append(parsed)
+        analyze_and_dispatch(letters, len(args.eml), dry_run=True)
+        raise SystemExit(0)
+
     if not EMAIL_ADDRESS or not EMAIL_PASSWORD or not GEMINI_API_KEY:
         raise SystemExit("Missing EMAIL_ADDRESS, EMAIL_PASSWORD, or GEMINI_API_KEY.")
 
-    inbox_content, checkpoint, scanned_count = fetch_and_parse_inbox()
-    analyze_and_dispatch(inbox_content, scanned_count)
-    save_inbox_checkpoint(checkpoint)
+    newsletters, checkpoint, scanned_count = fetch_and_parse_inbox(args.since_hours)
+    analyze_and_dispatch(newsletters, scanned_count, dry_run=args.dry_run)
+    if not args.dry_run and not args.since_hours:
+        save_inbox_checkpoint(checkpoint)

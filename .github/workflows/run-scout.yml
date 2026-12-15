@@ -8,7 +8,7 @@ on:
 jobs:
   run-scout:
     runs-on: ubuntu-22.04
-    timeout-minutes: 15  # Prevents hung runs from burning monthly runner minutes
+    timeout-minutes: 25  # Room for following newsletter links; still stops hung runs
     permissions:
       contents: write # Persist the inbox UID checkpoint after a successful run
 
@@ -24,7 +24,7 @@ jobs:
       - name: Install Dependencies
         run: |
           pip install --upgrade pip
-          pip install google-genai beautifulsoup4 requests markdown playwright tenacity
+          pip install google-genai beautifulsoup4 requests markdown playwright tenacity trafilatura lxml
           playwright install --with-deps chromium
 
       - name: Run Email Scout Script

@@ -25,12 +25,14 @@ def _log_retry(retry_state):
           f"retrying in {retry_state.next_action.sleep:.0f}s...", flush=True)
 
 
-def _config(model, max_output_tokens):
+def _config(model, max_output_tokens, tools=None):
     kwargs = dict(
         max_output_tokens=max_output_tokens,
         temperature=0.2,
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
     )
+    if tools:
+        kwargs["tools"] = tools
     if model not in _NO_THINKING_BUDGET:
         kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
     return types.GenerateContentConfig(**kwargs)
@@ -43,10 +45,10 @@ def _config(model, max_output_tokens):
     before_sleep=_log_retry,
     reraise=True,
 )
-def _generate_once(client, model, prompt, max_output_tokens):
+def _generate_once(client, model, prompt, max_output_tokens, tools=None):
     try:
         return client.models.generate_content(
-            model=model, contents=prompt, config=_config(model, max_output_tokens)
+            model=model, contents=prompt, config=_config(model, max_output_tokens, tools)
         )
     except ClientError as error:
         if error.code == 400 and model not in _NO_THINKING_BUDGET:
@@ -54,12 +56,12 @@ def _generate_once(client, model, prompt, max_output_tokens):
             print(f"⚠️ {model} rejected the thinking config; retrying without it.", flush=True)
             _NO_THINKING_BUDGET.add(model)
             return client.models.generate_content(
-                model=model, contents=prompt, config=_config(model, max_output_tokens)
+                model=model, contents=prompt, config=_config(model, max_output_tokens, tools)
             )
         raise
 
 
-def generate_report(api_key, prompt, max_output_tokens=32768):
+def generate_report(api_key, prompt, max_output_tokens=32768, tools=None):
     """Run the prompt down the fallback chain and return the finished text."""
     client = genai.Client(
         api_key=api_key, http_options=types.HttpOptions(timeout=REQUEST_TIMEOUT_MS)
@@ -68,7 +70,7 @@ def generate_report(api_key, prompt, max_output_tokens=32768):
     for index, model in enumerate(FALLBACK_MODELS):
         try:
             print(f"🧠 Calling {model}...", flush=True)
-            response = _generate_once(client, model, prompt, max_output_tokens)
+            response = _generate_once(client, model, prompt, max_output_tokens, tools)
             break
         except Exception as error:
             last = index == len(FALLBACK_MODELS) - 1
