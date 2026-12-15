@@ -6,6 +6,11 @@ on:
     - cron: '5 16 * * *'
   workflow_dispatch:
 
+# Both scrapers commit state to main: run them one at a time.
+concurrency:
+  group: scraper-state
+  cancel-in-progress: false
+
 jobs:
   run-scraper:
     runs-on: ubuntu-22.04
@@ -32,8 +37,15 @@ jobs:
           GEMINI_API_KEY_WEB: ${{ secrets.GEMINI_API_KEY_WEB }}
         run: python web_scraper.py
         
+      - name: Sync with latest main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase --autostash origin main
+
       - name: Commit Memory State Updates
         uses: stefanzweifel/git-auto-commit-action@v5
         with:
           commit_message: "🤖 Auto-update web scraper headline memory state"
           branch: main
+          file_pattern: 'last_headline_*.txt'

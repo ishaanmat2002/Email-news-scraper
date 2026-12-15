@@ -61,7 +61,8 @@ def _generate_once(client, model, prompt, max_output_tokens, tools=None):
         raise
 
 
-def generate_report(api_key, prompt, max_output_tokens=32768, tools=None):
+def generate_report(api_key, prompt, max_output_tokens=32768, tools=None,
+                    attempts_per_model=4, fallback_on_rate_limit=True):
     """Run the prompt down the fallback chain and return the finished text."""
     client = genai.Client(
         api_key=api_key, http_options=types.HttpOptions(timeout=REQUEST_TIMEOUT_MS)
@@ -70,10 +71,14 @@ def generate_report(api_key, prompt, max_output_tokens=32768, tools=None):
     for index, model in enumerate(FALLBACK_MODELS):
         try:
             print(f"🧠 Calling {model}...", flush=True)
-            response = _generate_once(client, model, prompt, max_output_tokens, tools)
+            call = _generate_once.retry_with(stop=stop_after_attempt(attempts_per_model))
+            response = call(client, model, prompt, max_output_tokens, tools)
             break
         except Exception as error:
             last = index == len(FALLBACK_MODELS) - 1
+            if (not fallback_on_rate_limit and isinstance(error, ClientError)
+                    and error.code == 429):
+                raise
             # Timeouts/connection errors are not ClientError/ServerError; treat them as retryable too.
             fallback_worthy = is_retryable(error) or not isinstance(error, ClientError)
             if last or not fallback_worthy:

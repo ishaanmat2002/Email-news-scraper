@@ -34,7 +34,8 @@ UNSAFE_LINK_TEXT = re.compile(
     r"\bread online\b|\bview online\b|privacy policy|terms of (use|service)|advertise (with|here)|"
     r"\bsponsored\b|refer a friend|referral (link|program)|share this|forward (this|to a friend)|"
     r"download (the|our) app|\bsign ?in\b|\blog ?in\b|my account|upgrade (to|your)|"
-    r"\bsubscribe( now| here| for free)?\b$|^subscribe\b|become a (paid )?(member|subscriber)|follow us",
+    r"\bsubscribe (now|here|for free|today)\b|^subscribe\b|\bsubscribe[.!]?$|"
+    r"become a (paid )?(member|subscriber)|follow us|delivered (straight )?to your inbox",
     re.I,
 )
 UNSAFE_URL = re.compile(
@@ -77,6 +78,37 @@ def _headline_of(anchor):
     return text[:160].rsplit(" ", 1)[0]
 
 
+STOPWORDS = set("the a an and or of to in on for with from by at as is are was be its it this that "
+                "how why what who will can into over after amid new says said".split())
+
+
+def _keywords(text):
+    return {w for w in re.findall(r"[a-z0-9$₹€£.]+", text.lower()) if len(w) > 2 and w not in STOPWORDS}
+
+
+def titles_match(headline, candidate_title, threshold=0.34, min_shared=3):
+    """True when a search result's title shares enough of the headline's key words.
+
+    Outlets reword headlines, so this asks for ~a third of the key words (and at least 3),
+    which keeps 'GIC backs Monzo in $500M round at $9.4B valuation' and drops unrelated pages.
+    """
+    wanted = _keywords(headline)
+    shared = wanted & _keywords(candidate_title)
+    return bool(wanted) and len(shared) >= min(min_shared, len(wanted)) and len(shared) / len(wanted) >= threshold
+
+
+def _is_sentence_fragment(anchor, text):
+    """A link inside running prose ('...teams up with former Z47 MD...') is not a story headline."""
+    if text[:1].islower() or len(text.split()) < 4:
+        return True
+    block = anchor.find_parent(["p", "li", "td", "div"])
+    if block is not None:
+        block_text = _clean(block.get_text(" "))
+        if len(block_text) > 200 and len(text) < 0.5 * len(block_text):
+            return True
+    return False
+
+
 def extract_story_links(soup, unsubscribe_urls=()):
     """Return [(headline, url)] for the links in a newsletter that look like stories."""
     blocked = {u.strip("<> ") for u in unsubscribe_urls}
@@ -88,6 +120,8 @@ def extract_story_links(soup, unsubscribe_urls=()):
         if not href.startswith("http") or href in blocked:
             continue
         if len(text) < 25:     # headlines, not "Read more" or "click here"
+            continue
+        if len(full_text) <= 120 and _is_sentence_fragment(anchor, text):
             continue
         if (UNSAFE_LINK_TEXT.search(full_text) or UNSAFE_URL.search(href)
                 or UNSAFE_URL.search(requests.utils.unquote(href))):
@@ -236,8 +270,10 @@ and the date. Name the outlet you relied on. If you cannot verify a story, say "
 
 {listing}"""
     try:
+        # Search grounding has its own, smaller quota: one quick try, no long retry chain.
         return generate_report(api_key, prompt, max_output_tokens=8192,
-                               tools=[types.Tool(google_search=types.GoogleSearch())])
+                               tools=[types.Tool(google_search=types.GoogleSearch())],
+                               attempts_per_model=1, fallback_on_rate_limit=False)
     except Exception as error:
         print(f"   ⚠️ Gemini web search unavailable ({error.__class__.__name__}); "
               "keeping newsletter text for those stories.", flush=True)
@@ -281,6 +317,8 @@ def enrich_newsletters(newsletters, gemini_api_key=None):
             for title, link, outlet in google_news_search(story["headline"]):
                 if not fetcher:
                     break
+                if not titles_match(story["headline"], title) or "linkedin" in outlet.lower():
+                    continue  # unrelated result: better unresolved than wrong
                 final_url, text = fetcher.fetch(link)
                 if _good_article(text):
                     print(f"      🔎 Found via search: {outlet}", flush=True)
