@@ -12,6 +12,17 @@ from email.mime.text import MIMEText
 from gemini_utils import generate_report
 
 EMAIL_ADDRESS = os.environ.get("EMAIL_ADDRESS")
+EXTRA_DIGEST_RECIPIENTS = [
+    e.strip() for e in os.environ.get(
+        "EXTRA_DIGEST_RECIPIENTS", "rghvbhatia7@gmail.com"
+    ).split(",") if e.strip()
+]
+def digest_recipients():
+    seen, out = set(), []
+    for e in [EMAIL_ADDRESS] + EXTRA_DIGEST_RECIPIENTS:
+        if e and e.lower() not in seen:
+            seen.add(e.lower()); out.append(e)
+    return out
 EMAIL_PASSWORD = os.environ.get("EMAIL_PASSWORD")
 GEMINI_API_KEY_WEB = os.environ.get("GEMINI_API_KEY_WEB")
 
@@ -221,7 +232,8 @@ def send_email_report(markdown_content):
     
     msg = MIMEMultipart('alternative')
     msg['From'] = EMAIL_ADDRESS
-    msg['To'] = EMAIL_ADDRESS
+    recipients = digest_recipients()
+    msg['To'] = ", ".join(recipients)
     msg['Subject'] = "🚀 Daily Startup Funding Digest"
     msg.attach(MIMEText(markdown_content, 'plain'))
     msg.attach(MIMEText(styled_html, 'html'))
@@ -230,7 +242,7 @@ def send_email_report(markdown_content):
         with smtplib.SMTP("smtp.gmail.com", 587) as server:
             server.starttls()
             server.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
-            server.sendmail(EMAIL_ADDRESS, EMAIL_ADDRESS, msg.as_string())
+            server.sendmail(EMAIL_ADDRESS, recipients, msg.as_string())
         print("Success! Web digest sent to your inbox.")
     except Exception as e:
         raise RuntimeError(f"Failed to send web digest email: {e}") from e

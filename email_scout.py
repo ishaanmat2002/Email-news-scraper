@@ -47,6 +47,17 @@ IGNORED_SENDER_DOMAINS = (
 )
 
 EMAIL_ADDRESS = os.environ.get("EMAIL_ADDRESS")
+EXTRA_DIGEST_RECIPIENTS = [
+    e.strip() for e in os.environ.get(
+        "EXTRA_DIGEST_RECIPIENTS", "rghvbhatia7@gmail.com"
+    ).split(",") if e.strip()
+]
+def digest_recipients():
+    seen, out = set(), []
+    for e in [EMAIL_ADDRESS] + EXTRA_DIGEST_RECIPIENTS:
+        if e and e.lower() not in seen:
+            seen.add(e.lower()); out.append(e)
+    return out
 EMAIL_PASSWORD = os.environ.get("EMAIL_PASSWORD")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 STATE_FILE = ".email_scout_state.json"
@@ -373,7 +384,8 @@ def analyze_and_dispatch(newsletters, scanned_count, dry_run=False):
     
     msg = MIMEMultipart('alternative')
     msg['From'] = EMAIL_ADDRESS
-    msg['To'] = EMAIL_ADDRESS
+    recipients = digest_recipients()
+    msg['To'] = ", ".join(recipients)
     msg['Subject'] = "🚀 Curated Deep-Dive VC & Market Intelligence"
     msg.attach(MIMEText(markdown_report, 'plain'))
     msg.attach(MIMEText(styled_html, 'html'))
@@ -381,7 +393,7 @@ def analyze_and_dispatch(newsletters, scanned_count, dry_run=False):
     with smtplib.SMTP("smtp.gmail.com", 587) as server:
         server.starttls()
         server.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
-        server.sendmail(EMAIL_ADDRESS, EMAIL_ADDRESS, msg.as_string())
+        server.sendmail(EMAIL_ADDRESS, recipients, msg.as_string())
     print("Success! Mobile-responsive HTML brief dispatched.", flush=True)
 
 
