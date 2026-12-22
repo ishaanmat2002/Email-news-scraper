@@ -49,7 +49,7 @@ IGNORED_SENDER_DOMAINS = (
 EMAIL_ADDRESS = os.environ.get("EMAIL_ADDRESS")
 EXTRA_DIGEST_RECIPIENTS = [
     e.strip() for e in os.environ.get(
-        "EXTRA_DIGEST_RECIPIENTS", "rghvbhatia7@gmail.com"
+        "EXTRA_DIGEST_RECIPIENTS", "rghvbhatia7@gmail.com,yashbharadwaj16@gmail.com"
     ).split(",") if e.strip()
 ]
 def digest_recipients():
