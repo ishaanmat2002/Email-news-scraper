@@ -14,6 +14,7 @@ import argparse
 from datetime import datetime, timedelta
 from email.utils import parseaddr
 from gemini_utils import generate_report
+from email_html import render_digest_html
 from story_enricher import enrich_newsletters, extract_story_links, render_payload
 
 # Newsletters that are always relevant, whatever their keyword score.
@@ -343,44 +344,7 @@ def analyze_and_dispatch(newsletters, scanned_count, dry_run=False):
     print("🧠 Piping intelligent payload to Gemini...", flush=True)
     markdown_report = generate_report(GEMINI_API_KEY, prompt)
     
-    # Convert Markdown to HTML and wrap tables in mobile-responsive containers
-    html_body = markdown.markdown(markdown_report, extensions=['extra', 'nl2br', 'tables'])
-    html_body = html_body.replace("<table>", '<div class="table-container"><table>').replace("</table>", "</table></div>")
-    
-    styled_html = f"""
-    <html>
-    <head>
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <style>
-      body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; line-height: 1.6; color: #333333; padding: 10px; max-width: 850px; margin: auto; background: #f4f6f8; }}
-      .wrapper {{ background: #ffffff; padding: 25px; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.05); border-top: 4px solid #1a73e8; }}
-      h1 {{ color: #1a1a1a; font-size: 22px; border-bottom: 2px solid #eaeaea; padding-bottom: 10px; margin-top: 0; }}
-      h2 {{ color: #202124; font-size: 16px; margin-top: 25px; border-bottom: 1px solid #eaeaea; padding-bottom: 6px; }}
-      ul {{ padding-left: 18px; }}
-      li {{ margin-bottom: 8px; font-size: 14px; }}
-      strong {{ color: #202124; }}
-      .table-container {{ width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; margin: 15px 0; border: 1px solid #e0e0e0; border-radius: 6px; }}
-      table {{ width: 100%; border-collapse: collapse; font-size: 13px; text-align: left; background: #fff; }}
-      th, td {{ padding: 10px 12px; border-bottom: 1px solid #eaeaea; }}
-      th {{ background: #f1f3f4; color: #202124; font-weight: 600; white-space: nowrap; }}
-      tr:last-child td {{ border-bottom: none; }}
-      @media screen and (max-width: 600px) {{
-        .wrapper {{ padding: 12px; }}
-        body {{ padding: 0; background: #ffffff; }}
-        table, th, td {{ font-size: 12px; padding: 8px; }}
-      }}
-      .footer {{ margin-top: 25px; font-size: 11px; color: #80868b; text-align: center; border-top: 1px solid #eaeaea; padding-top: 12px; }}
-    </style>
-    </head>
-    <body>
-      <div class="wrapper">
-        <h1>🚀 Executive VC Intelligence</h1>
-        {html_body}
-        <div class="footer">Automated Virtual VC Pipeline • Powered by Gemini</div>
-      </div>
-    </body>
-    </html>
-    """
+    styled_html = render_digest_html(markdown_report, "🚀 Executive VC Intelligence", "Automated Virtual VC Pipeline • Powered by Gemini", accent="#1a73e8")
     
     msg = MIMEMultipart('alternative')
     msg['From'] = EMAIL_ADDRESS
