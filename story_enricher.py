@@ -143,6 +143,29 @@ def _good_article(text):
     return bool(text) and len(text) >= MIN_ARTICLE_CHARS and not PAYWALL_MARKERS.search(text[:4000])
 
 
+def _is_homepage(url):
+    """True for a bare domain / homepage URL with no article path or query."""
+    parsed = urlparse(url or "")
+    return not parsed.path.strip("/") and not parsed.query
+
+
+def preserve_specific_url(original_url, final_url):
+    """Keep the specific article URL; never downgrade it to a homepage.
+
+    Publishers often redirect a headless/paywalled request from the article
+    to their homepage. The browser's final URL is then just the domain, and
+    using it as the story's source made digest links open the website
+    instead of the article. Only accept the final URL when it is itself a
+    specific page (e.g. a tracking link resolving to the article), or when
+    the original was already only a homepage.
+    """
+    if not final_url:
+        return original_url
+    if _is_homepage(final_url) and not _is_homepage(original_url):
+        return original_url
+    return final_url
+
+
 class ArticleFetcher:
     """One headless browser reused for every link in the run."""
 
@@ -309,6 +332,8 @@ def enrich_newsletters(newsletters, gemini_api_key=None):
             print(f"   🔗 [{index}/{min(len(all_stories), MAX_STORIES_PER_RUN)}] {story['headline'][:80]}", flush=True)
             if fetcher:
                 final_url, text = fetcher.fetch(story["url"])
+                # A homepage redirect must not replace the article URL.
+                final_url = preserve_specific_url(story["url"], final_url)
                 if _good_article(text):
                     story.update(source_url=final_url, outlet=urlparse(final_url).netloc,
                                  article=text[:ARTICLE_CHARS_KEPT], method="link")
@@ -321,6 +346,9 @@ def enrich_newsletters(newsletters, gemini_api_key=None):
                     continue  # unrelated result: better unresolved than wrong
                 final_url, text = fetcher.fetch(link)
                 if _good_article(text):
+                    # Keep the specific article, not a homepage redirect;
+                    # fall back to the newsletter's own article URL.
+                    final_url = preserve_specific_url(story["url"], final_url)
                     print(f"      🔎 Found via search: {outlet}", flush=True)
                     story.update(source_url=final_url, outlet=outlet,
                                  article=text[:ARTICLE_CHARS_KEPT], method="search")

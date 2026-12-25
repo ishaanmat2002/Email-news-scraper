@@ -13,6 +13,7 @@ from email.mime.text import MIMEText
 import argparse
 from datetime import datetime, timedelta
 from email.utils import parseaddr
+from urllib.parse import urlparse
 from gemini_utils import generate_report
 from email_html import render_digest_html
 from story_enricher import enrich_newsletters, extract_story_links, render_payload
@@ -300,6 +301,54 @@ def send_status_email(message, scanned_count):
         server.sendmail(EMAIL_ADDRESS, EMAIL_ADDRESS, msg.as_string())
     print("📬 Email Scout status email dispatched.", flush=True)
 
+def _host(url):
+    return urlparse(url or "").netloc.lower().removeprefix("www.")
+
+
+def fix_source_links(markdown_report, newsletters):
+    """Repair homepage-only links in the generated report.
+
+    Gemini sometimes shortens a story's SOURCE URL to the outlet's domain,
+    so the digest link opens the website instead of the article. Replace a
+    bare-domain link with the specific article URL collected for that host.
+    When several stories share a host, pick the one whose headline/company
+    words appear in the same line; if that is still ambiguous, leave the
+    link unchanged rather than pointing at the wrong article.
+    """
+    by_host = {}
+    for newsletter in newsletters:
+        for story in newsletter.get("stories", []):
+            url = story.get("source_url") or story.get("url") or ""
+            parsed = urlparse(url)
+            if parsed.netloc and (parsed.path.strip("/") or parsed.query):
+                by_host.setdefault(_host(url), []).append((story.get("headline", ""), url))
+    if not by_host:
+        return markdown_report
+
+    def repair_line(line):
+        def repl(match):
+            label, url = match.group(1), match.group(2).strip()
+            parsed = urlparse(url)
+            if parsed.path.strip("/") or parsed.query:
+                return match.group(0)  # already a specific article URL
+            candidates = by_host.get(_host(url), [])
+            if len(candidates) == 1:
+                return f"[{label}]({candidates[0][1]})"
+            line_words = set(re.findall(r"[a-z0-9]+", line.lower()))
+            scored = []
+            for headline, candidate_url in candidates:
+                words = {w for w in re.findall(r"[a-z0-9]+", headline.lower()) if len(w) > 3}
+                scored.append((len(words & line_words), candidate_url))
+            scored.sort(reverse=True)
+            if scored and scored[0][0] >= 2 and (len(scored) == 1 or scored[0][0] > scored[1][0]):
+                return f"[{label}]({scored[0][1]})"
+            return match.group(0)
+
+        return re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", repl, line)
+
+    return "\n".join(repair_line(line) for line in markdown_report.splitlines())
+
+
 def build_prompt(raw_content):
     return f"""
     You are an elite venture capital research analyst running an automated daily curation desk.
@@ -318,7 +367,11 @@ def build_prompt(raw_content):
     3. MASTER DEALS TABLE: Place all funding rounds and deals into a comprehensive Markdown table:
        | Company | Sector / Focus | Amount / Valuation | Lead Investors / Backers | Strategic Highlight | Source |
        The Source cell is a Markdown link [outlet](SOURCE URL) to the story.
-    4. THEMATIC SECTIONS: For macro trends, regulatory changes, or AI developments that do not fit the table, write dense bullet points under clear headers (e.g., ## AI & Deep Tech, ## Policy & Macro), each ending with a [source](URL) link where one exists.
+       Copy each SOURCE URL exactly, in full, character for character. Never shorten
+       it to the outlet's domain or homepage (e.g. never link to https://inc42.com/
+       when the SOURCE is https://inc42.com/buzz/some-article/): the link must open
+       the specific article, not the website.
+    4. THEMATIC SECTIONS: For macro trends, regulatory changes, or AI developments that do not fit the table, write dense bullet points under clear headers (e.g., ## AI & Deep Tech, ## Policy & Macro), each ending with a [source](URL) link where one exists, using the full SOURCE URL exactly as given, never just the domain.
     5. STYLE: Dense, factual, and strictly executive-ready. Avoid conversational preamble or meta-commentary.
     """
 
@@ -343,7 +396,8 @@ def analyze_and_dispatch(newsletters, scanned_count, dry_run=False):
 
     print("🧠 Piping intelligent payload to Gemini...", flush=True)
     markdown_report = generate_report(GEMINI_API_KEY, prompt)
-    
+    markdown_report = fix_source_links(markdown_report, newsletters)
+
     styled_html = render_digest_html(markdown_report, "🚀 Executive VC Intelligence", "Automated Virtual VC Pipeline • Powered by Gemini", accent="#1a73e8")
     
     msg = MIMEMultipart('alternative')
