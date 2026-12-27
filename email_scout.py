@@ -305,15 +305,41 @@ def _host(url):
     return urlparse(url or "").netloc.lower().removeprefix("www.")
 
 
-def fix_source_links(markdown_report, newsletters):
-    """Repair homepage-only links in the generated report.
+OUTLET_HOSTS = {
+    "moneycontrol": {"moneycontrol.com"},
+    "economic times": {"economictimes.indiatimes.com", "epaper.indiatimes.com"},
+    "the economic times": {"economictimes.indiatimes.com", "epaper.indiatimes.com"},
+    "et ai": {"economictimes.indiatimes.com"},
+    "ettech": {"ettech.com", "economictimes.indiatimes.com", "epaper.indiatimes.com"},
+    "dealroom": {"dealroom.co"},
+    "inc42": {"inc42.com"},
+    "entrackr": {"entrackr.com"},
+    "yourstory": {"yourstory.com"},
+    "vccircle": {"vccircle.com"},
+    "the ken": {"the-ken.com"},
+    "the arc": {"thearcweb.com"},
+}
 
-    Gemini sometimes shortens a story's SOURCE URL to the outlet's domain,
-    so the digest link opens the website instead of the article. Replace a
-    bare-domain link with the specific article URL collected for that host.
-    When several stories share a host, pick the one whose headline/company
-    words appear in the same line; if that is still ambiguous, leave the
-    link unchanged rather than pointing at the wrong article.
+_LINK_STOPWORDS = {
+    "with", "from", "that", "this", "will", "have", "after", "over", "into",
+    "says", "said", "india", "indian", "startup", "startups", "funding",
+    "round", "crore", "million", "billion", "raises", "raised", "news",
+}
+
+
+def fix_source_links(markdown_report, newsletters):
+    """Repair broken source links in the generated report.
+
+    Gemini breaks source links three ways: shortening a URL to the outlet's
+    bare domain, attaching one article's URL to every row (26 Dec 2026:
+    all 12 deal rows pointed at the same ET AI article, labelled
+    Moneycontrol), and labelling a link with a different outlet than the
+    URL's host. A link is treated as broken when it is bare-domain, when
+    its label names a known outlet whose host does not match the URL, or
+    when the same URL is reused for three or more rows. Broken links are
+    replaced with the collected article URL whose headline words match
+    the row; when no candidate matches confidently, the link is dropped
+    to plain text rather than pointing at the wrong article.
     """
     by_host = {}
     for newsletter in newsletters:
@@ -322,31 +348,73 @@ def fix_source_links(markdown_report, newsletters):
             parsed = urlparse(url)
             if parsed.netloc and (parsed.path.strip("/") or parsed.query):
                 by_host.setdefault(_host(url), []).append((story.get("headline", ""), url))
-    if not by_host:
-        return markdown_report
 
-    def repair_line(line):
-        def repl(match):
+    link_re = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
+    url_counts = {}
+    for _, url in link_re.findall(markdown_report):
+        url_counts[url] = url_counts.get(url, 0) + 1
+
+    def host_matches(host, allowed):
+        return any(host == a or host.endswith("." + a) for a in allowed)
+
+    lines = markdown_report.splitlines()
+    out_lines = []
+    for i, line in enumerate(lines):
+        # The row itself outweighs neighbouring rows: table rows carry the
+        # company name on the link's own line, split-cell rows just above it.
+        context = "\n".join(lines[max(0, i - 3):i])
+        line_words = set(re.findall(r"[a-z0-9]+", line.lower()))
+        context_words = set(re.findall(r"[a-z0-9]+", context.lower()))
+
+        def repl(match, line_words=line_words, context_words=context_words):
             label, url = match.group(1), match.group(2).strip()
             parsed = urlparse(url)
-            if parsed.path.strip("/") or parsed.query:
-                return match.group(0)  # already a specific article URL
-            candidates = by_host.get(_host(url), [])
-            if len(candidates) == 1:
-                return f"[{label}]({candidates[0][1]})"
-            line_words = set(re.findall(r"[a-z0-9]+", line.lower()))
+            host = _host(url)
+            label_key = label.strip().strip("[] ").lower()
+            allowed = OUTLET_HOSTS.get(label_key)
+            bare = not (parsed.path.strip("/") or parsed.query)
+            wrong_outlet = allowed is not None and not host_matches(host, allowed)
+            repeated = url_counts.get(url, 0) >= 3
+            if not (bare or wrong_outlet or repeated):
+                return match.group(0)  # specific article, right outlet, not reused
+
+            if allowed:
+                candidates = [c for h in allowed for c in by_host.get(h, [])]
+                # Collected URLs may sit on a subdomain of the outlet host.
+                candidates += [c for h, cs in by_host.items()
+                               if host_matches(h, allowed) for c in cs
+                               if c not in candidates]
+            elif bare:
+                candidates = by_host.get(host, [])
+            else:
+                candidates = [c for cs in by_host.values() for c in cs]
+            candidates = [(h, u) for h, u in candidates if u != url]
+
+            # Score on the row's own line first; neighbouring lines are
+            # only a fallback for split-cell rows, since they also carry
+            # the previous rows' company names.
             scored = []
             for headline, candidate_url in candidates:
-                words = {w for w in re.findall(r"[a-z0-9]+", headline.lower()) if len(w) > 3}
+                words = {w for w in re.findall(r"[a-z0-9]+", headline.lower())
+                         if len(w) > 3 and w not in _LINK_STOPWORDS}
                 scored.append((len(words & line_words), candidate_url))
+            if not scored or max(s for s, _ in scored) == 0:
+                scored = []
+                for headline, candidate_url in candidates:
+                    words = {w for w in re.findall(r"[a-z0-9]+", headline.lower())
+                             if len(w) > 3 and w not in _LINK_STOPWORDS}
+                    scored.append((len(words & context_words), candidate_url))
             scored.sort(reverse=True)
-            if scored and scored[0][0] >= 2 and (len(scored) == 1 or scored[0][0] > scored[1][0]):
+            if scored and scored[0][0] >= 1 and (
+                    len(scored) == 1 or scored[0][0] > scored[1][0]):
                 return f"[{label}]({scored[0][1]})"
-            return match.group(0)
+            if len(candidates) == 1 and bare and not repeated:
+                return f"[{label}]({candidates[0][1]})"
+            return label  # no confident article: plain text beats a wrong link
 
-        return re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", repl, line)
+        out_lines.append(link_re.sub(repl, line))
 
-    return "\n".join(repair_line(line) for line in markdown_report.splitlines())
+    return "\n".join(out_lines)
 
 
 def build_prompt(raw_content):
