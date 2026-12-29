@@ -353,6 +353,10 @@ def fix_source_links(markdown_report, newsletters):
     url_counts = {}
     for _, url in link_re.findall(markdown_report):
         url_counts[url] = url_counts.get(url, 0) + 1
+    # Cap how often any URL can appear in the sent mail. Without this the
+    # repair itself can swap many broken links to the same matching
+    # article (28 Dec 2026: one Dealroom roundup page on 15 rows).
+    final_counts = {}
 
     def host_matches(host, allowed):
         return any(host == a or host.endswith("." + a) for a in allowed)
@@ -373,9 +377,12 @@ def fix_source_links(markdown_report, newsletters):
             label_key = label.strip().strip("[] ").lower()
             allowed = OUTLET_HOSTS.get(label_key)
             bare = not (parsed.path.strip("/") or parsed.query)
+            # A roundup/resource page is not a specific article.
+            roundup = "/resources/" in parsed.path
             wrong_outlet = allowed is not None and not host_matches(host, allowed)
             repeated = url_counts.get(url, 0) >= 3
-            if not (bare or wrong_outlet or repeated):
+            if not (bare or roundup or wrong_outlet or repeated):
+                final_counts[url] = final_counts.get(url, 0) + 1
                 return match.group(0)  # specific article, right outlet, not reused
 
             if allowed:
@@ -388,7 +395,9 @@ def fix_source_links(markdown_report, newsletters):
                 candidates = by_host.get(host, [])
             else:
                 candidates = [c for cs in by_host.values() for c in cs]
-            candidates = [(h, u) for h, u in candidates if u != url]
+            candidates = [(h, u) for h, u in candidates
+                          if u != url and "/resources/" not in urlparse(u).path
+                          and final_counts.get(u, 0) < 2]
 
             # Score on the row's own line first; neighbouring lines are
             # only a fallback for split-cell rows, since they also carry
@@ -407,8 +416,10 @@ def fix_source_links(markdown_report, newsletters):
             scored.sort(reverse=True)
             if scored and scored[0][0] >= 1 and (
                     len(scored) == 1 or scored[0][0] > scored[1][0]):
+                final_counts[scored[0][1]] = final_counts.get(scored[0][1], 0) + 1
                 return f"[{label}]({scored[0][1]})"
             if len(candidates) == 1 and bare and not repeated:
+                final_counts[candidates[0][1]] = final_counts.get(candidates[0][1], 0) + 1
                 return f"[{label}]({candidates[0][1]})"
             return label  # no confident article: plain text beats a wrong link
 
