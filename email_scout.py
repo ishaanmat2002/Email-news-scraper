@@ -324,7 +324,42 @@ _LINK_STOPWORDS = {
     "with", "from", "that", "this", "will", "have", "after", "over", "into",
     "says", "said", "india", "indian", "startup", "startups", "funding",
     "round", "crore", "million", "billion", "raises", "raised", "news",
+    "company", "market", "shares", "share", "stock", "growth", "revenue",
+    "profit", "loss", "year", "quarter", "results", "report", "update",
+    "moneycontrol", "economic", "times", "ettech", "dealroom", "inc42",
+    "entrackr", "yourstory", "vccircle", "source", "article", "articles",
+    "story", "stories", "latest", "today", "https", "http", "www", "com",
+    "html", "business", "markets", "technology", "tech", "economy",
 }
+
+
+def _slug_words(url):
+    """Distinctive words in a URL path slug (not host/query)."""
+    path = urlparse(url or "").path.lower()
+    return {w for w in re.findall(r"[a-z][a-z0-9]+", path)
+            if len(w) > 2 and w not in _LINK_STOPWORDS
+            and not w.isdigit()}
+
+
+def _slug_matches_row(url, line_words, context_words):
+    """Stricter validation (30 Dec 2026): a link only stays if a
+    distinctive company/topic word from its row appears in the article
+    URL slug. PC Jeweller -> Cyient DLM and GCC -> Tata market-cap
+    links passed the outlet/reuse checks but fail this one. Rows whose
+    own line carries the company are checked on that line; split-cell
+    rows fall back to neighbouring lines."""
+    slug = _slug_words(url)
+    if not slug:
+        return False
+    row = {w for w in line_words if len(w) > 2 and w not in _LINK_STOPWORDS}
+    if slug & row:
+        return True
+    # Only use context when the line itself is a bare source cell.
+    if len(row) <= 2:
+        ctx = {w for w in context_words
+               if len(w) > 2 and w not in _LINK_STOPWORDS}
+        return bool(slug & ctx)
+    return False
 
 
 def fix_source_links(markdown_report, newsletters):
@@ -367,8 +402,13 @@ def fix_source_links(markdown_report, newsletters):
         # The row itself outweighs neighbouring rows: table rows carry the
         # company name on the link's own line, split-cell rows just above it.
         context = "\n".join(lines[max(0, i - 3):i])
-        line_words = set(re.findall(r"[a-z0-9]+", line.lower()))
-        context_words = set(re.findall(r"[a-z0-9]+", context.lower()))
+        # Strip link URLs before word matching, otherwise a wrong
+        # article's slug words are present in the row via the URL
+        # itself and every link appears to match its row.
+        clean_line = link_re.sub(r"\1", line)
+        clean_context = link_re.sub(r"\1", context)
+        line_words = set(re.findall(r"[a-z0-9]+", clean_line.lower()))
+        context_words = set(re.findall(r"[a-z0-9]+", clean_context.lower()))
 
         def repl(match, line_words=line_words, context_words=context_words):
             label, url = match.group(1), match.group(2).strip()
@@ -381,7 +421,10 @@ def fix_source_links(markdown_report, newsletters):
             roundup = "/resources/" in parsed.path
             wrong_outlet = allowed is not None and not host_matches(host, allowed)
             repeated = url_counts.get(url, 0) >= 3
-            if not (bare or roundup or wrong_outlet or repeated):
+            slug_mismatch = not bare and not _slug_matches_row(
+                url, line_words, context_words)
+            if not (bare or roundup or wrong_outlet or repeated
+                    or slug_mismatch):
                 final_counts[url] = final_counts.get(url, 0) + 1
                 return match.group(0)  # specific article, right outlet, not reused
 
@@ -397,7 +440,8 @@ def fix_source_links(markdown_report, newsletters):
                 candidates = [c for cs in by_host.values() for c in cs]
             candidates = [(h, u) for h, u in candidates
                           if u != url and "/resources/" not in urlparse(u).path
-                          and final_counts.get(u, 0) < 2]
+                          and final_counts.get(u, 0) < 2
+                          and _slug_matches_row(u, line_words, context_words)]
 
             # Score on the row's own line first; neighbouring lines are
             # only a fallback for split-cell rows, since they also carry
